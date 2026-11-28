@@ -282,7 +282,7 @@ def test_duplicate_and_branch_copy_independent_skill_usage(isolated_sessions, mo
     monkeypatch.setattr(routes, "_session_requires_cli_metadata_lookup", lambda _session: False)
     monkeypatch.setattr(routes, "_is_messaging_session_record", lambda _session: False)
     monkeypatch.setattr(routes, "_webui_sidecar_lineage_messages_for_display", lambda _session: list(source.messages))
-    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _session, messages: messages)
+    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _session, messages, **kw: messages)
     monkeypatch.setattr(routes, "get_state_db_session_messages", lambda *_args, **_kwargs: [])
     monkeypatch.setattr(routes, "_state_db_backstop_limit_for_display", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(routes, "_reconcile_api_content_sidecars", lambda *_args, **_kwargs: None)

@@ -6816,15 +6816,24 @@ def _get_or_materialize_session(sid: str, *, refresh_cli_messages: bool = False)
                 profile=getattr(s, "profile", None),
             )
             current_messages = list(getattr(s, "messages", None) or [])
+            # #7600: a legacy sidecar stores the framed steer while the fresh
+            # CLI transcript carries the split row, so the raw prefix compare
+            # never passes and the live transcript update stops landing. Adopt
+            # the sidecar against the fresh rows first, and persist the
+            # normalization even when the merge decision is to keep the current
+            # transcript, so the next refresh compares split against split.
+            normalized_messages = _adopt_state_db_steer_split(current_messages, latest_messages)
             if (
                 latest_messages
-                and len(latest_messages) >= len(current_messages)
-                and _session_messages_have_prefix(latest_messages, current_messages)
+                and len(latest_messages) >= len(normalized_messages)
+                and _session_messages_have_prefix(latest_messages, normalized_messages)
             ):
                 # Keep the stitched CLI transcript authoritative on the first
                 # WebUI continuation path without clobbering later divergent
                 # WebUI-owned turns.
                 s.messages = list(latest_messages)
+            elif normalized_messages != current_messages:
+                s.messages = normalized_messages
         return s
     except KeyError:
         pass
@@ -12519,6 +12528,7 @@ def _merged_webui_lineage_messages_for_display(
     messages=None,
     *,
     parent_session=_LINEAGE_PARENT_SESSION_UNSET,
+    state_messages=None,
 ) -> list:
     """Include immediate parent-only rows when a WebUI continuation sidecar is partial.
 
@@ -12535,6 +12545,12 @@ def _merged_webui_lineage_messages_for_display(
     parent_messages = list(getattr(parent_session, "messages", []) or [])
     if not parent_messages:
         return primary_messages
+    if state_messages:
+        # #7600: the child transcript is already normalized, but the parent
+        # sidecar may predate the state.db split. Adopt the parent rows against
+        # the caller's snapshot before the prefix check and merge keys, or the
+        # framed parent row re-surfaces beside the child's split row.
+        parent_messages = _adopt_state_db_steer_split(parent_messages, state_messages)
     if _messages_start_with_visible_prefix(primary_messages, parent_messages):
         return primary_messages
     merged_messages = []
@@ -16642,6 +16658,7 @@ def _handle_session_get(handler, parsed) -> bool:
                     s,
                     sidecar_messages,
                     parent_session=lineage_parent,
+                    state_messages=state_db_messages,
                 )
                 sidecar_messages = _adopt_state_db_steer_split(sidecar_messages, state_db_messages)
                 _all_msgs = merge_session_messages_append_only(
@@ -16656,6 +16673,7 @@ def _handle_session_get(handler, parsed) -> bool:
                     s,
                     _all_msgs,
                     parent_session=lineage_parent,
+                    state_messages=state_db_messages,
                 )
                 _all_msgs = _project_native_image_payload_conflicts_for_display(
                     projection_sidecar_messages,
@@ -20819,15 +20837,28 @@ def handle_post(handler, parsed) -> bool:
             if _backstop is not None:
                 _state_db_reader_kwargs["limit"] = _backstop
             source_state = get_state_db_session_messages(source.session_id, **_state_db_reader_kwargs)
-            source_messages = merge_session_messages_append_only(
+            # #7600: keep_count indexes GET's display view, which adopts the
+            # legacy-sidecar steer split before merging. Branch must merge the
+            # same rows: otherwise the fork keeps framed + split as two rows and
+            # a keep_count sized on GET ends on the duplicate steer, dropping
+            # the selected final answer.
+            _branch_sidecar_messages = _adopt_state_db_steer_split(
                 _webui_sidecar_lineage_messages_for_display(source),
+                source_state,
+            )
+            if isinstance(source_context, list) and source_context:
+                source_context = _adopt_state_db_steer_split(source_context, source_state)
+            source_messages = merge_session_messages_append_only(
+                _branch_sidecar_messages,
                 source_state,
                 truncation_watermark=getattr(source, "truncation_watermark", None),
                 truncation_boundary=getattr(source, "truncation_boundary", None),
                 **({"incoming_provenance": "state_db", "cancelled_journal_owner_messages": source.messages}
                    if cancelled_owner else {}),
             )
-            source_messages = _merged_webui_lineage_messages_for_display(source, source_messages)
+            source_messages = _merged_webui_lineage_messages_for_display(
+                source, source_messages, state_messages=source_state,
+            )
             if cancelled_owner:
                 source_context = reconciled_state_db_messages_for_session(
                     source, prefer_context=True, state_messages=source_state,

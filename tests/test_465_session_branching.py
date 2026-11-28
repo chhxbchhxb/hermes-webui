@@ -513,7 +513,7 @@ def test_branch_route_slices_merged_display_view_not_raw_sidecar(monkeypatch):
     monkeypatch.setattr(
         routes,
         "_merged_webui_lineage_messages_for_display",
-        lambda _s, messages=None: list(messages if messages is not None else []),
+        lambda _s, messages=None, **kw: list(messages if messages is not None else []),
     )
     monkeypatch.setattr(routes, "_evict_sessions_over_cap", lambda: None)
     monkeypatch.setattr(routes, "publish_session_list_changed", lambda *a, **k: None)
@@ -548,7 +548,7 @@ def test_branch_route_uses_get_display_backstop_for_large_state_db(monkeypatch):
         return [{"role": "assistant", "content": "displayed conclusion"}]
     monkeypatch.setattr(routes, "get_state_db_session_messages", _state_rows)
     monkeypatch.setattr(routes, "merge_session_messages_append_only", lambda _side, state, **_k: state)
-    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages: messages)
+    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages, **kw: messages)
     monkeypatch.setattr(routes, "_evict_sessions_over_cap", lambda: None)
     monkeypatch.setattr(routes, "publish_session_list_changed", lambda *_a, **_k: None)
     monkeypatch.setattr(routes.Session, "save", lambda self: None)
@@ -586,7 +586,7 @@ def test_branch_only_copies_skill_provenance_when_full_history_is_kept(
     monkeypatch.setattr(routes, "_webui_sidecar_lineage_messages_for_display", lambda _s: source.messages)
     monkeypatch.setattr(routes, "get_state_db_session_messages", lambda *_a, **_k: [])
     monkeypatch.setattr(routes, "merge_session_messages_append_only", lambda side, _state, **_k: side)
-    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages: messages)
+    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages, **kw: messages)
     monkeypatch.setattr(routes, "_evict_sessions_over_cap", lambda: None)
     monkeypatch.setattr(routes, "publish_session_list_changed", lambda *_a, **_k: None)
     monkeypatch.setattr(routes.Session, "save", lambda self: None)
@@ -613,7 +613,7 @@ def test_branch_route_messaging_empty_cli_does_not_copy_hidden_state_db(monkeypa
     monkeypatch.setattr(routes, "_webui_sidecar_lineage_messages_for_display", lambda _s: [conclusion])
     monkeypatch.setattr(routes, "get_state_db_session_messages", lambda *_a, **_k: (_ for _ in ()).throw(AssertionError("hidden state.db read")))
     monkeypatch.setattr(routes, "merge_session_messages_append_only", lambda side, state, **_k: side + state)
-    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages: messages)
+    monkeypatch.setattr(routes, "_merged_webui_lineage_messages_for_display", lambda _s, messages, **kw: messages)
     monkeypatch.setattr(routes, "_evict_sessions_over_cap", lambda: None)
     monkeypatch.setattr(routes, "publish_session_list_changed", lambda *_a, **_k: None)
     monkeypatch.setattr(routes.Session, "save", lambda self: None)

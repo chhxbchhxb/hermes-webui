@@ -12487,6 +12487,18 @@ def _unwrap_state_db_steer_row(msg, display_kind=None):
     return True
 
 
+def _steer_split_timestamp_key(value):
+    """Adoption-proof timestamp, normalized exactly like the merge identity.
+
+    ``_session_message_merge_key`` truncates to whole seconds
+    (``_normalized_message_timestamp_for_key``), so keying the proof on the
+    exact float made a sub-second drift between the sidecar write and the
+    state.db write re-surface the duplicate row the merge had already
+    collapsed.
+    """
+    return _normalized_message_timestamp_for_key(_compression_anchor_timestamp_as_float(value))
+
+
 def _adopt_state_db_steer_split(local_messages, state_messages):
     """#7600: sidecars saved before the state.db split keep the framed steer. Rewrite such a
     row to the projected split only when exactly one typed state.db steer row proves it."""
@@ -12496,7 +12508,7 @@ def _adopt_state_db_steer_split(local_messages, state_messages):
             continue
         raw = row.get('api_content')
         if isinstance(raw, str) and raw:
-            ts = _compression_anchor_timestamp_as_float(row.get('timestamp'))
+            ts = _steer_split_timestamp_key(row.get('timestamp'))
             proofs.setdefault((raw, ts), []).append(row)
     if not proofs:
         return local_messages
@@ -12505,7 +12517,7 @@ def _adopt_state_db_steer_split(local_messages, state_messages):
         if not isinstance(msg, dict) or msg.get('role') != 'user' or msg.get('api_content'):
             continue
         text = _state_db_steer_stored_text(msg)
-        ts = _compression_anchor_timestamp_as_float(msg.get('timestamp') or msg.get('_ts'))
+        ts = _steer_split_timestamp_key(msg.get('timestamp') or msg.get('_ts'))
         hits = proofs.get((text, ts)) if text else None
         if hits and len(hits) == 1:
             out[i] = {**msg, 'content': copy.deepcopy(hits[0]['content']),
@@ -13348,6 +13360,9 @@ def _reconciled_visible_count_for_sidebar(
         stamped = _stamp_pending_source_for_display(session, state_messages)
     except Exception:
         stamped = state_messages
+    # #7600: adopt the legacy-sidecar split GET applies before counting, or the
+    # overlay reports the framed duplicate row GET already collapsed.
+    sidecar_messages = _adopt_state_db_steer_split(sidecar_messages, stamped)
     try:
         merged = merge_session_messages_append_only(
             sidecar_messages,
