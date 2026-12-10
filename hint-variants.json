@@ -1,0 +1,4 @@
+{
+  "user_stop_hint": "The run was cancelled by the user before Research finished. No provider failure occurred.",
+  "server_settle_hint": "The WebUI server stopped this run before Hermes finished; you did not cancel it. No provider failure occurred."
+}
