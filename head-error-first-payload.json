@@ -1,0 +1,144 @@
+{
+  "scenario": "error-first-user-stop",
+  "frame_order": [
+    "context_status",
+    "memory_status",
+    "apperror",
+    "cancel"
+  ],
+  "terminal_order": [
+    "apperror",
+    "cancel"
+  ],
+  "frames": [
+    {
+      "event": "context_status",
+      "payload": {
+        "session_id": "stop_won_error_first_hint",
+        "prefill": {
+          "status": "not_configured",
+          "source": "none",
+          "label": "",
+          "message_count": 0
+        }
+      }
+    },
+    {
+      "event": "memory_status",
+      "payload": {
+        "type": "memory_status",
+        "state": "ok",
+        "session_id": "stop_won_error_first_hint",
+        "stream_id": "stream-stop-won-error-first"
+      }
+    },
+    {
+      "event": "apperror",
+      "payload": {
+        "message": "Task cancelled.",
+        "type": "cancelled",
+        "session_id": "stop_won_error_first_hint",
+        "old_session_id": "stop_won_error_first_hint",
+        "stale_writeback_skipped": true,
+        "hint": "The run was cancelled by the user before Research finished. No provider failure occurred."
+      }
+    },
+    {
+      "event": "cancel",
+      "payload": {
+        "message": "Cancelled by user",
+        "type": "cancelled",
+        "status": "cancelled",
+        "session": {
+          "session_id": "stop_won_error_first_hint",
+          "title": "Old title before Stop",
+          "workspace": "/private/tmp/pytest-of-xiaobao/pytest-12/test_dump_user_stop_error_firs0",
+          "model": "gpt-4o",
+          "model_provider": null,
+          "reasoning_effort": null,
+          "message_count": 3,
+          "created_at": 1796886888.2682,
+          "updated_at": 1796886888.333332,
+          "last_message_at": 1796886888.0,
+          "transcript_generation": 0,
+          "transcript_generation_baseline": 0,
+          "pinned": false,
+          "archived": false,
+          "project_id": null,
+          "profile": null,
+          "input_tokens": 0,
+          "output_tokens": 0,
+          "estimated_cost": null,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 0,
+          "cache_hit_percent": null,
+          "personality": null,
+          "compression_anchor_visible_idx": null,
+          "compression_anchor_message_key": null,
+          "compression_anchor_summary": null,
+          "pre_compression_snapshot": false,
+          "context_engine": null,
+          "compression_anchor_engine": null,
+          "compression_anchor_mode": null,
+          "compression_anchor_details": {},
+          "context_engine_state": {},
+          "context_length": null,
+          "threshold_tokens": null,
+          "last_prompt_tokens": null,
+          "post_compression_context_tokens_estimate": null,
+          "compression_recovery": {},
+          "recommended_recovery_action": null,
+          "gateway_routing": null,
+          "gateway_routing_history": [],
+          "last_used_model": null,
+          "manual_title": false,
+          "created_workspace": "/private/tmp/pytest-of-xiaobao/pytest-12/test_dump_user_stop_error_firs0",
+          "user_message_count": 2,
+          "visible_message_count": 3,
+          "active_stream_id": null,
+          "pending_user_message": null,
+          "has_pending_user_message": false,
+          "is_cli_session": false,
+          "source_tag": null,
+          "raw_source": null,
+          "session_source": null,
+          "source_label": null,
+          "read_only": false,
+          "enabled_toolsets": null,
+          "composer_draft": {},
+          "process_wakeup_pause": {},
+          "share_token": null,
+          "share_created_at": null,
+          "skill_provenance": {},
+          "is_streaming": false,
+          "messages": [
+            {
+              "role": "user",
+              "content": "earlier turn",
+              "timestamp": 1.0
+            },
+            {
+              "role": "user",
+              "content": "hello before stop",
+              "timestamp": 1796886888.268219,
+              "_recovered": true
+            },
+            {
+              "role": "assistant",
+              "content": "**Task cancelled:** Task cancelled.\n\n*The run was cancelled by the user before Research finished. No provider failure occurred.*",
+              "_error": true,
+              "provider_details": "Task cancelled.",
+              "provider_details_label": "Cancellation details",
+              "timestamp": 1796886888
+            }
+          ],
+          "memory_status": {
+            "state": "ok"
+          },
+          "regeneration_revision": "02e4ee52af63bf448edf6bedc0efa24d6d98bddb1f71dcdb379bf74fae606eb7"
+        },
+        "session_id": "stop_won_error_first_hint"
+      }
+    }
+  ]
+}
