@@ -1,0 +1,76 @@
+{
+  "tag": "after-fix",
+  "before": {
+    "engine": "browser",
+    "raw": "browser",
+    "voices": [
+      "",
+      "Old Voice",
+      "New Voice",
+      "Third Voice"
+    ]
+  },
+  "after": {
+    "engine": "edge",
+    "raw": "browser",
+    "voices": [
+      "",
+      "zh-CN-XiaoxiaoNeural",
+      "zh-CN-XiaoyiNeural",
+      "zh-CN-YunxiNeural",
+      "zh-CN-YunjianNeural",
+      "zh-CN-YunyangNeural",
+      "en-US-AriaNeural",
+      "en-US-GuyNeural",
+      "en-US-AndrewMultilingualNeural",
+      "en-US-AvaMultilingualNeural",
+      "en-US-BrianMultilingualNeural",
+      "en-US-EmmaMultilingualNeural",
+      "id-ID-GadisNeural",
+      "fr-FR-RemyMultilingualNeural",
+      "fr-FR-VivienneMultilingualNeural",
+      "fr-FR-DeniseNeural",
+      "fr-FR-EloiseNeural",
+      "fr-FR-HenriNeural",
+      "fr-CA-AntoineNeural",
+      "fr-CA-JeanNeural",
+      "fr-CA-SylvieNeural",
+      "fr-CA-ThierryNeural"
+    ],
+    "voiceLabels": [
+      "Default (Xiaoxiao)",
+      "Xiaoxiao (Chinese, Female)",
+      "Xiaoyi (Chinese, Female)",
+      "Yunxi (Chinese, Male)",
+      "Yunjian (Chinese, Male)",
+      "Yunyang (Chinese, Male)"
+    ],
+    "noteText": "(not applied in this browser)",
+    "noteVisible": true,
+    "dataUnapplied": "true",
+    "refusedWrites": [
+      "hermes-lang",
+      "hermes-default-message-mode",
+      "hermes-auto-scroll-follow",
+      "hermes-theme",
+      "hermes-lang",
+      "hermes-session-profile-counts",
+      "hermes-webui-profile-dropdown-cache-v1",
+      "hermes-font-size",
+      "hermes-auto-scroll-follow",
+      "hermes-webui-composer-control-order",
+      "hermes-webui-tab-order",
+      "hermes-webui-hidden-tabs",
+      "hermes-lang",
+      "hermes-rtl",
+      "hermes-tts-engine",
+      "hermes-tts-voice",
+      "hermes-default-message-mode",
+      "hermes-tts-engine",
+      "hermes-tts-voice",
+      "hermes-pref-send_key",
+      "hermes-pref-language",
+      "hermes-default-message-mode"
+    ]
+  }
+}
