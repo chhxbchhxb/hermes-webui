@@ -123,3 +123,21 @@ def test_heading_after_table_is_not_merged():
 def test_input_without_blank_lines_is_returned_unchanged():
     doc = "| a | b |\n|---|---|\n| 1 | 2 |\n"
     assert _fold(doc) == doc
+
+
+def test_blank_line_between_two_tables_is_preserved():
+    doc = (
+        "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+        "| c | d |\n|---|---|\n| 3 | 4 |\n"
+    )
+    assert _fold(doc) == doc
+
+
+def test_prose_ending_with_pipe_after_a_complete_table_is_preserved():
+    doc = "| 1 | 2 |\n\nUse the operator |\n"
+    assert _fold(doc) == doc
+
+
+def test_raw_pre_block_is_untouched():
+    doc = "<pre><code>\n| a | b |\n\n| 1 | 2 |\n</code></pre>\n"
+    assert _fold(doc) == doc

@@ -10803,8 +10803,16 @@ function _stripVisibleAssistantEchoFromThinking(thinkingText, ...visibleTexts){
 function _foldTableSoftBreaks(input){
   const text=String(input||'');
   if(text.indexOf('\n\n')<0) return text;
+  // Raw <pre> examples are literal text, not markdown tables. The renderer's
+  // rawPreStash runs later, so protect these blocks before this fold can eat
+  // their blank lines.
+  const preParts=text.split(/(<pre\b[^>]*>[\s\S]*?<\/pre>)/gi);
+  if(preParts.length>1){
+    return preParts.map((part,index)=>index%2?part:_foldTableSoftBreaks(part)).join('');
+  }
   const lines=text.split('\n');
   const out=[];
+  const isTableSeparator=line=>/^\s*\|[\s|:-]+\|\s*$/.test(line||'');
   let inFence=false, fenceLen=0;
   for(let i=0;i<lines.length;i++){
     const line=lines[i];
@@ -10825,11 +10833,26 @@ function _foldTableSoftBreaks(input){
     if(j>=lines.length){out.push(line);continue;}
     const next=lines[j];
     if(/^ {0,3}\|.*\|[ \t]*$/.test(next)){
+      // A following header + separator starts a SECOND table. Removing this
+      // blank line would make the table pass absorb its header and separator
+      // as ordinary data rows of the first table.
+      const after=lines[j+1];
+      if(after!==undefined&&isTableSeparator(after)){
+        out.push(line);
+        continue;
+      }
       // Next line is a complete table row: the blank line is just noise.
       i=j-1;
       continue;
     }
     if(!/\|[ \t]*$/.test(next)){
+      out.push(line);
+      continue;
+    }
+    // A tail can continue a cell only when the previous row is visibly
+    // incomplete. A complete row followed by prose that happens to end in a
+    // pipe is a paragraph after the table, not another table cell.
+    if(/\|[ \t]*$/.test(prev)){
       out.push(line);
       continue;
     }

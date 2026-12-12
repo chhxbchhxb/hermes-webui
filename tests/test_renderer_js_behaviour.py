@@ -388,6 +388,27 @@ class TestCommonLLMShapes:
         assert "<p><table" not in out
         assert "</table></p>" not in out
 
+    def test_two_tables_separated_by_a_blank_line_stay_separate(self, driver_path):
+        src = (
+            "| a | b |\n|---|---|\n| 1 | 2 |\n\n"
+            "| c | d |\n|---|---|\n| 3 | 4 |\n"
+        )
+        out = _render(driver_path, src)
+        assert out.count("<table>") == 2, out
+        assert "<th>a</th>" in out and "<th>c</th>" in out, out
+        assert "<td>1</td>" in out and "<td>3</td>" in out, out
+
+    def test_prose_ending_in_pipe_after_table_stays_a_paragraph(self, driver_path):
+        src = "| 1 | 2 |\n\nUse the operator |\n"
+        out = _render(driver_path, src)
+        assert "<p>Use the operator |</p>" in out, out
+        assert "Use the operator |</td>" not in out, out
+
+    def test_raw_pre_table_example_keeps_its_blank_line(self, driver_path):
+        src = "<pre><code>\n| a | b |\n\n| 1 | 2 |\n</code></pre>\n"
+        out = _render(driver_path, src)
+        assert "| a | b |\n\n| 1 | 2 |" in out, out
+
     def test_table_pipe_inside_inline_code_is_protected(self, driver_path):
         """Pipes inside backtick code in table cells must not create extra columns."""
         src = (
