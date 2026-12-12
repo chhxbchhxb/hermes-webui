@@ -7482,6 +7482,36 @@ def _profile_default_model_state(profile=None):
     return default_model or get_effective_default_model(), default_provider
 
 
+def _configured_default_ownership_for_profile(profile, model, model_provider):
+    """Return the cached tri-state verdict for a session-create model pair.
+
+    Explicit picks and every non-default pair are out of scope.  Only the
+    profile's own configured default may consult the bounded catalog signal;
+    a cache miss or profile mismatch is ``unknown`` and therefore cannot keep
+    the provider pin.
+    """
+    default_model, default_provider = _profile_default_model_state(profile)
+    if not default_provider or not model or str(model).strip() != str(default_model).strip():
+        return "not-applicable"
+    if str(model_provider or "").strip() != str(default_provider or "").strip():
+        return "not-applicable"
+    try:
+        from api import config as _cfg
+
+        signal = _cfg.get_cached_configured_default_ownership(profile)
+    except Exception:
+        return "unknown"
+    if not isinstance(signal, dict):
+        return "unknown"
+    if (
+        str(signal.get("model") or "").strip() != str(default_model).strip()
+        or str(signal.get("provider") or "").strip() != str(default_provider).strip()
+    ):
+        return "unknown"
+    state = signal.get("state")
+    return state if state in {"owned", "known-mismatch", "unknown"} else "unknown"
+
+
 def _profile_default_reasoning_effort(profile=None):
     """Return the profile reasoning preference for a newly-created session."""
     try:
