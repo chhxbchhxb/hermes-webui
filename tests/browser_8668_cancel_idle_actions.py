@@ -615,28 +615,28 @@ def _exercise_stop_next_prompts(page) -> list[str]:
   S.busy = true;
   _clarifyPendingBySession.set(sid, {pending: {question: 'old question'}});
   _clarifySessionId = sid;
-  // Inject the newer turn the moment Stop releases the pane. That is exactly
-  // when a queued send starts in production (120ms after setBusy(false)); the
-  // injection lands inside the adapter's wait window without depending on how
-  // long the HTTP cancel takes.
+  // Inject the newer turn at the snapshot adapter's entry. That is strictly
+  // after Stop's prompt cleanup and the idle release, and before the adapter's
+  // wait/retry window. Injecting on any setBusy(false) is flaky: an unrelated
+  // idle transition can run before cleanup and make the fixture race the wrong
+  // ordering (the CI failure this replaces).
   window.__injectNextTurn = true;
-  const realSetBusy = window.setBusy;
-  window.setBusy = function (v) {
-    const out = realSetBusy.apply(this, arguments);
-    if (v === false && window.__injectNextTurn) {
+  const realAdopt = window.adoptCancelledSessionSnapshotThenRepaint;
+  window.adoptCancelledSessionSnapshotThenRepaint = function (...args) {
+    if (window.__injectNextTurn) {
       window.__injectNextTurn = false;
       S.busy = true;
       S.activeStreamId = 'newer-turn-stream';
       _clarifyPendingBySession.set(sid, {pending: {question: 'newer question'}});
       _clarifySessionId = sid;
     }
-    return out;
+    return realAdopt.apply(this, args);
   };
   let accepted = false;
   try {
     accepted = await cancelSessionStream(S.session);
   } finally {
-    window.setBusy = realSetBusy;
+    window.adoptCancelledSessionSnapshotThenRepaint = realAdopt;
   }
   const keptEntry = _clarifyPendingBySession.get(sid);
   return {
