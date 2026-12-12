@@ -73,6 +73,9 @@ EXTRACTED_FUNCTIONS = [
     "_kanbanRenderColumn",
     "_kanbanScrollTargets",
     "_kanbanAllScrollHosts",
+    "_kanbanLaneScrollHosts",
+    "_kanbanBoardScrollPositions",
+    "_kanbanAnchorScrollHost",
     "_kanbanBoardScrollPosition",
     "_kanbanRememberBoardScroll",
     "_kanbanRenderBoard",
@@ -106,7 +109,7 @@ function showToast(){}
 function t(key){ return key; }
 function esc(v){ return v == null ? '' : String(v); }
 function jsArg(v){ return JSON.stringify(v); }
-function _kanbanBoardQuery(){ return ''; }
+function _kanbanBoardQuery(){ return _kanbanCurrentBoard ? '?board=' + encodeURIComponent(_kanbanCurrentBoard) : ''; }
 function _kanbanColumnLabel(name){ return name; }
 function _kanbanCard(){ return '<article class="kanban-card"></article>'; }
 function _kanbanSuppressNextCardClick(){}
@@ -201,6 +204,27 @@ SCENARIOS = r"""
   await run('block_empty', () => blockKanbanTask('t_1'));
   _kanbanNotePrompt = async () => null;
   await run('block_cancel', () => blockKanbanTask('t_1'));
+
+  // A live refresh may switch boards while the note dialog is open. The
+  // original task id belongs to the board that opened the dialog; submitting
+  // against the new board must be refused rather than sending a cross-board id.
+  const boardSwitch = async (label, fn) => {
+    __calls.length = 0;
+    _kanbanCurrentBoard = 'board-a';
+    _kanbanNotePrompt = async () => { _kanbanCurrentBoard = 'board-b'; return 'note'; };
+    await fn();
+    out[label] = __calls.map(c => ({path: c.path, method: c.opts && c.opts.method, body: c.opts && c.opts.body}));
+  };
+  await boardSwitch('detail_board_switch', () => updateKanbanTask('t_1', {status: 'scheduled'}));
+  await boardSwitch('bulk_board_switch', () => bulkUpdateKanban());
+  await boardSwitch('block_board_switch', () => blockKanbanTask('t_1'));
+
+  // Control: when the board did not change, the request is pinned to it.
+  __calls.length = 0;
+  _kanbanCurrentBoard = 'board-a';
+  _kanbanNotePrompt = async () => 'note';
+  await updateKanbanTask('t_1', {status: 'scheduled'});
+  out.detail_same_board = __calls.map(c => c.path);
 
   // initial Ready anchor + refresh behaviour
   const makeBoard = () => ({
@@ -342,6 +366,75 @@ SCENARIOS = r"""
   }
   out.render_path = renderPath;
 
+  // Profile lanes are independent scroll hosts. The first lane's positive
+  // offset must not become every lane's position, and each lane's initial
+  // Ready anchor must be measured from that lane's own geometry.
+  const lanePath = {};
+  if (typeof _kanbanRenderBoard === 'function') {
+    const laneSpecs = [
+      {key: 'lane-a', readyLeft: 800},
+      {key: 'lane-b', readyLeft: 1200},
+    ];
+    const makeHost = readyLeft => ({
+      scrollLeft: 0, scrollWidth: 2000, clientWidth: 900,
+      querySelector(sel){
+        if (String(sel).indexOf('data-status="ready"') >= 0) {
+          return {getBoundingClientRect: () => ({left: readyLeft, right: readyLeft + 260})};
+        }
+        return {};
+      },
+      getBoundingClientRect: () => ({left: 0, right: 900}),
+    });
+    const makeLaneBoard = () => {
+      const state = {html: '', laneHosts: []};
+      const board = {
+        classList: {toggle(){}},
+        scrollLeft: 0, scrollWidth: 2000, clientWidth: 900,
+        get innerHTML(){ return state.html; },
+        set innerHTML(v){
+          state.html = v;
+          state.laneHosts = laneSpecs.map(spec => makeHost(spec.readyLeft));
+        },
+        querySelector(sel){
+          if (String(sel).indexOf('kanban-column') >= 0 || String(sel).indexOf('kanban-profile-lane') >= 0) {
+            return state.laneHosts.length ? {} : null;
+          }
+          return null;
+        },
+        querySelectorAll(sel){
+          if (sel === '.kanban-board') return state.laneHosts;
+          if (sel === '.kanban-profile-lane') {
+            return state.laneHosts.map((host, index) => ({
+              dataset: {kanbanLane: laneSpecs[index].key},
+              querySelector: () => host,
+            }));
+          }
+          return [];
+        },
+        getBoundingClientRect: () => ({left: 0, right: 900}),
+      };
+      return {board, state};
+    };
+    _kanbanBoard = {columns: [
+      {name: 'triage', tasks: [{id: 't_1', status: 'triage'}]},
+      {name: 'ready', tasks: [{id: 't_2', status: 'ready'}]},
+    ]};
+    _kanbanLanesByProfile = true;
+    _kanbanAnchoredBoard = null;
+    _kanbanCurrentBoard = null;
+    _kanbanLastScrollLeft = null;
+    const paint = makeLaneBoard();
+    __state.renderBoard = paint.board;
+    _kanbanRenderBoard();
+    lanePath.first_anchor = paint.state.laneHosts.map(host => host.scrollLeft);
+
+    paint.state.laneHosts[0].scrollLeft = 0;
+    paint.state.laneHosts[1].scrollLeft = 240;
+    _kanbanRenderBoard();
+    lanePath.after_refresh = paint.state.laneHosts.map(host => host.scrollLeft);
+  }
+  out.lane_path = lanePath;
+
   console.log(JSON.stringify(out));
 })();
 """
@@ -360,7 +453,7 @@ def _build_driver() -> str:
     const_block = _extract_kanban_consts(js)
 
     state_decls = re.findall(
-        r"^let _(?:kanbanAnchoredBoard|kanbanLastScrollLeft|kanbanBoard|kanbanLanesByProfile)\s*=\s*[^;]+;$",
+        r"^let _(?:kanbanAnchoredBoard|kanbanLastScrollLeft|kanbanLastScrollPositions|kanbanBoard|kanbanLanesByProfile)\s*=\s*[^;]+;$",
         js,
         re.MULTILINE,
     )
@@ -424,8 +517,7 @@ def test_offered_actions_follow_current_status(behaviour):
     assert "scheduled" in matrix["running"]["moves"]
 
     # review: approve (done) is offered, Review itself is not re-offered
-    assert "done" in matrix["review"]["moves"]
-    assert "review" not in matrix["review"]["moves"]
+    assert matrix["review"]["moves"] == ["done", "archived"]
     assert matrix["review"]["block"] is False
 
     # archived: only the recovery moves survive
@@ -578,3 +670,24 @@ def test_render_path_board_switch_reanchors(behaviour):
     path = behaviour["render_path"]
     assert path["board_switch"] == 788, "a board switch must run the anchor again"
     assert path["board_switch_refresh"] == 788, "the new anchor must then be stable"
+
+
+# ── 7. A board switch while the note dialog is open cancels the move ──────
+
+@pytest.mark.parametrize("label", ["detail_board_switch", "bulk_board_switch", "block_board_switch"])
+def test_note_submit_after_board_switch_sends_no_request(behaviour, label):
+    assert behaviour[label] == [], f"{label} used the new board with the old task id"
+
+
+def test_note_submit_on_the_same_board_keeps_the_board_pin(behaviour):
+    assert behaviour["detail_same_board"] == ["/api/kanban/tasks/t_1?board=board-a"]
+
+
+# ── 8. Profile lanes keep independent anchors and scroll positions ────────
+
+def test_profile_lanes_anchor_independently(behaviour):
+    assert behaviour["lane_path"]["first_anchor"] == [788, 1188], behaviour["lane_path"]
+
+
+def test_profile_lanes_restore_independent_positions(behaviour):
+    assert behaviour["lane_path"]["after_refresh"] == [0, 240], behaviour["lane_path"]

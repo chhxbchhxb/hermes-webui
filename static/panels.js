@@ -3051,6 +3051,9 @@ let _kanbanAnchoredBoard = null;
 // board switch) — 0 is a real, deliberate position and must not be treated as
 // absent, or a reader parked at the far left gets yanked back by the anchor.
 let _kanbanLastScrollLeft = null;
+// Profile lanes scroll independently. Keep their positions by lane key so a
+// positive offset in one lane never becomes every lane's refresh position.
+let _kanbanLastScrollPositions = new Map();
 
 // Profile lanes nest each lane's columns in its own .kanban-board, so the
 // element that actually scrolls is not always #kanbanBoard. Pick whichever
@@ -3076,6 +3079,39 @@ function _kanbanAllScrollHosts(board){
   return [board, ...inner];
 }
 
+// One entry per independently scrolling profile lane. The consolidated view
+// has no lane sections and is handled by the existing scalar path.
+function _kanbanLaneScrollHosts(board){
+  if (!board || typeof board.querySelectorAll !== 'function') return [];
+  return Array.from(board.querySelectorAll('.kanban-profile-lane')).map(lane => {
+    const host = typeof lane.querySelector === 'function' ? lane.querySelector('.kanban-board') : null;
+    const laneName = lane.dataset && lane.dataset.kanbanLane != null ? String(lane.dataset.kanbanLane) : '';
+    return {key: 'lane:' + laneName, el: host || lane};
+  }).filter(entry => entry.el);
+}
+
+function _kanbanBoardScrollPositions(board){
+  if (!board) return null;
+  if (typeof board.querySelector === 'function' && !board.querySelector('.kanban-column')) return null;
+  const lanes = _kanbanLaneScrollHosts(board);
+  const hosts = lanes.length ? lanes : [{key: 'consolidated', el: board}];
+  const positions = new Map();
+  hosts.forEach(({key, el}) => positions.set(key, Number(el.scrollLeft) || 0));
+  return positions;
+}
+
+function _kanbanAnchorScrollHost(host){
+  if (!host || !host.clientWidth) return false;
+  const ready = host.querySelector('.kanban-column[data-status="ready"]');
+  if (!ready) return false;
+  const hostRect = host.getBoundingClientRect();
+  const readyRect = ready.getBoundingClientRect();
+  if (readyRect.left >= hostRect.left && readyRect.right <= hostRect.right) return true;
+  const gap = 12;
+  host.scrollLeft = Math.max(0, host.scrollLeft + (readyRect.left - hostRect.left) - gap);
+  return true;
+}
+
 // Read the horizontal position the reader is actually at.
 // Returns null when there is no rendered column tree to read (the loading
 // placeholder replaced it, or the first paint has not happened yet) so callers
@@ -3096,16 +3132,32 @@ function _kanbanBoardScrollPosition(board){
 function _kanbanRememberBoardScroll(board){
   const live = _kanbanBoardScrollPosition(board);
   if (live !== null) _kanbanLastScrollLeft = live;
+  const positions = _kanbanBoardScrollPositions(board);
+  if (positions) _kanbanLastScrollPositions = positions;
   return live;
 }
 
-function _kanbanApplyBoardScroll(board, prevScroll){
+function _kanbanApplyBoardScroll(board, prevScroll, prevPositions){
   if (!board) return;
   const key = _kanbanCurrentBoard || '__default__';
   const targets = _kanbanScrollTargets(board);
-  // Only the same board's refresh preserves the reader's position; switching
-  // boards legitimately starts from a fresh anchor.
-  if (_kanbanAnchoredBoard === key) {
+  const laneHosts = _kanbanLaneScrollHosts(board);
+  const laneMode = laneHosts.length > 0;
+  const anchorKey = key + (laneMode ? ':lanes' : ':flat');
+  // Only the same board AND view mode preserves the reader's position;
+  // switching boards (or toggling lane grouping) starts from a fresh anchor.
+  if (_kanbanAnchoredBoard === anchorKey) {
+    if (laneMode) {
+      laneHosts.forEach(({key: laneKey, el}) => {
+        const saved = prevPositions && typeof prevPositions.get === 'function'
+          ? prevPositions.get(laneKey) : undefined;
+        if (saved !== undefined && saved !== null) el.scrollLeft = saved;
+        else _kanbanAnchorScrollHost(el);
+      });
+      _kanbanLastScrollPositions = _kanbanBoardScrollPositions(board) || prevPositions || new Map();
+      _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+      return;
+    }
     // innerHTML swaps can clamp scrollLeft when the column mix changes, so
     // write the previous position back. Write every candidate host rather than
     // re-detecting overflow here: a just-swapped tree may not have laid out
@@ -3117,18 +3169,31 @@ function _kanbanApplyBoardScroll(board, prevScroll){
     }
     return;
   }
-  // Fresh anchor territory (first paint or a board switch): any remembered
-  // position belongs to the previous board and must not leak into this one.
+  // Fresh anchor territory (first paint, board switch or view-mode switch):
+  // any remembered position belongs to the previous context.
   _kanbanLastScrollLeft = null;
+  _kanbanLastScrollPositions = new Map();
   if (!board.clientWidth) return; // not laid out yet — try on the next render
-  if (!targets.length) { _kanbanAnchoredBoard = key; return; }
+  if (laneMode) {
+    let laidOut = true;
+    laneHosts.forEach(({el}) => {
+      if (!el.clientWidth) laidOut = false;
+      else _kanbanAnchorScrollHost(el);
+    });
+    if (!laidOut) return;
+    _kanbanAnchoredBoard = anchorKey;
+    _kanbanLastScrollPositions = _kanbanBoardScrollPositions(board) || new Map();
+    _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
+    return;
+  }
+  if (!targets.length) { _kanbanAnchoredBoard = anchorKey; return; }
   const host = targets[0];
   const hostRect = host.getBoundingClientRect();
   const ready = host.querySelector('.kanban-column[data-status="ready"]');
   if (!ready) return;
   const readyRect = ready.getBoundingClientRect();
   if (readyRect.left >= hostRect.left && readyRect.right <= hostRect.right) {
-    _kanbanAnchoredBoard = key;
+    _kanbanAnchoredBoard = anchorKey;
     return;
   }
   // Land Ready flush against the viewport edge minus the board gap so the
@@ -3138,7 +3203,7 @@ function _kanbanApplyBoardScroll(board, prevScroll){
   _kanbanAllScrollHosts(board).forEach(el => {
     el.scrollLeft = Math.max(0, el.scrollLeft + shift);
   });
-  _kanbanAnchoredBoard = key;
+  _kanbanAnchoredBoard = anchorKey;
   _kanbanLastScrollLeft = _kanbanBoardScrollPosition(board);
 }
 
@@ -3163,8 +3228,10 @@ function _kanbanRenderBoard(){
   // pre-first-paint) falls back to the remembered value.
   const liveScroll = _kanbanBoardScrollPosition(board);
   const prevScroll = liveScroll !== null ? liveScroll : _kanbanLastScrollLeft;
+  const livePositions = _kanbanBoardScrollPositions(board);
+  const prevPositions = livePositions || _kanbanLastScrollPositions;
   board.innerHTML = _kanbanLanesByProfile ? _kanbanRenderProfileLanes(columns) : columns.map(_kanbanRenderColumn).join('');
-  _kanbanApplyBoardScroll(board, prevScroll);
+  _kanbanApplyBoardScroll(board, prevScroll, prevPositions);
 }
 
 function _kanbanCard(task, status){
@@ -3581,12 +3648,16 @@ async function bulkUpdateKanban(){
   const ids = _kanbanSelectedTaskIds();
   const status = $('kanbanBulkStatus') ? $('kanbanBulkStatus').value : '';
   if (!ids.length || !status) return;
+  const board = _kanbanCurrentBoard;
   // Bulk uses the same note policy as the detail view and drag-drop: ask once,
   // send the same reason for every card, and send nothing when cancelled.
   let reason = '';
   if (_kanbanTransitionNeedsNote(status)) {
     const note = await _kanbanNotePrompt({status: String(status).trim().toLowerCase(), bulk: ids.length});
     if (note === null) return;
+    // A live refresh may have switched boards while the dialog was open. The
+    // selected ids belong to the original board, never the newly active one.
+    if (_kanbanCurrentBoard !== board) return;
     const raw = typeof note === 'string' ? note : '';
     reason = raw.trim() ? raw : '';
   }
@@ -3605,8 +3676,10 @@ async function bulkUpdateKanban(){
 async function blockKanbanTask(taskId){
   // The note is context for whoever reads the card next; it is not a wake
   // timer. Cancelling the prompt must not touch the server at all.
+  const board = _kanbanCurrentBoard;
   const note = await _kanbanNotePrompt({status: 'blocked'});
   if (note === null) return;
+  if (_kanbanCurrentBoard !== board) return;
   try {
     await api('/api/kanban/tasks/' + encodeURIComponent(taskId) + '/block' + _kanbanBoardQuery(), {method: 'POST', body: JSON.stringify(_kanbanReasonOnlyBody(note))});
     await loadKanbanTask(taskId);
@@ -4341,6 +4414,9 @@ function _kanbanStatusActionsFor(task){
   const moves = [];
   ['triage', 'todo', 'scheduled', 'ready', 'review', 'done', 'archived'].forEach(status => {
     if (status === current) return;
+    // _patch_task() refuses these direct moves from review. They are unguarded
+    // from other statuses, so the restriction belongs to the source status.
+    if (current === 'review' && ['triage', 'todo', 'ready'].includes(status)) return;
     const sources = KANBAN_MOVE_SOURCES[status];
     if (sources) { if (sources.includes(current)) moves.push(status); return; }
     if (KANBAN_UNGUARDED_MOVES.includes(status)) moves.push(status);
@@ -4380,6 +4456,7 @@ function _kanbanNotePrompt(opts){
   const hint = cfg.hint || t('kanban_note_hint');
   return new Promise(resolve => {
     if (typeof document === 'undefined' || !document.body) { resolve(''); return; }
+    const opener = document.activeElement;
     const overlay = document.createElement('div');
     overlay.className = 'kanban-note-overlay';
     overlay.innerHTML = `<div class="kanban-note-card" role="dialog" aria-modal="true" aria-labelledby="kanbanNoteTitle" aria-describedby="kanbanNoteHint">
@@ -4392,11 +4469,16 @@ function _kanbanNotePrompt(opts){
         </div>
       </div>`;
     let settled = false;
+    let focusCleanup = () => {};
     const finish = value => {
       if (settled) return;
       settled = true;
+      focusCleanup();
       document.removeEventListener('keydown', onKey, true);
       if (overlay.parentNode) overlay.parentNode.removeChild(overlay);
+      if (opener && typeof opener.focus === 'function' && opener.isConnected !== false) {
+        try { opener.focus(); } catch(_) {}
+      }
       resolve(value);
     };
     const onKey = event => {
@@ -4407,6 +4489,7 @@ function _kanbanNotePrompt(opts){
     overlay.querySelector('.kanban-note-submit').addEventListener('click', () => finish(input ? input.value : ''));
     document.addEventListener('keydown', onKey, true);
     document.body.appendChild(overlay);
+    if (typeof _trapModalFocus === 'function') focusCleanup = _trapModalFocus(overlay);
     if (input) { try { input.focus(); } catch(_) {} }
   });
 }
@@ -4415,6 +4498,7 @@ async function updateKanbanTask(taskId, patch, opts){
   if (!taskId || !patch) return;
   const o = opts || {};
   const requested = String(patch.status || '').trim().toLowerCase();
+  const board = _kanbanCurrentBoard;
   let body = patch;
   // Detail button, drag-drop and the quick card actions all funnel here, so
   // the note policy is identical across entry points. A card carrying an
@@ -4422,6 +4506,7 @@ async function updateKanbanTask(taskId, patch, opts){
   if (requested && _kanbanTransitionNeedsNote(requested) && o.skipNote !== true && !Object.prototype.hasOwnProperty.call(patch, 'reason')) {
     const note = await _kanbanNotePrompt({status: requested});
     if (note === null) return;
+    if (_kanbanCurrentBoard !== board) return;
     body = Object.assign({}, patch, _kanbanTransitionBody(requested, note));
   }
   try {

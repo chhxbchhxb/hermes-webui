@@ -364,6 +364,17 @@ def test_kanban_task_modal_focus_trap_is_installed_and_removed():
     assert "_kanbanTaskModalFocusCleanup = null;" in close_body
 
 
+def test_kanban_note_prompt_traps_focus_and_restores_the_opener():
+    """The note dialog must keep Tab inside and return focus when it closes."""
+    match = re.search(r"function _kanbanNotePrompt\([^)]*\)\{(.*?)\n\}", PANELS, re.DOTALL)
+    assert match, "_kanbanNotePrompt() not found"
+    body = match.group(1)
+    assert "document.activeElement" in body, "the opener was not captured"
+    assert "_trapModalFocus(overlay)" in body, "the shared focus trap is not installed"
+    assert "focusCleanup" in body, "the focus trap is not cleaned up on close"
+    assert ".focus()" in body, "focus is not returned to the opener"
+
+
 def test_kanban_board_modal_focus_trap_is_installed_and_removed():
     """Board modal open calls should install focus trap and close should tear it down."""
     create_board_match = re.search(r"function openKanbanCreateBoard\(\)\{(.*?)\n\}", PANELS, re.DOTALL)
