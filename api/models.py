@@ -15360,6 +15360,12 @@ def _session_message_content_key(
     ), msg)
 
 
+def _session_message_tool_calls_key(msg: dict) -> str:
+    """Return the canonical tool-call component of a visible message key."""
+    tool_calls = msg.get("tool_calls")
+    return json.dumps(tool_calls, sort_keys=True, default=str) if tool_calls else ""
+
+
 def _session_message_visible_key(
     msg: dict,
     *,
@@ -15371,8 +15377,7 @@ def _session_message_visible_key(
     # (but share identical empty content) are not collapsed by sidecar
     # prefix matching.  Without this, all tool-calling messages map to
     # ("assistant", "") and the merge treats state.db rows as replays.
-    _tc = msg.get("tool_calls")
-    _tc_key = json.dumps(_tc, sort_keys=True, default=str) if _tc else ""
+    _tc_key = _session_message_tool_calls_key(msg)
     role = str(msg.get("role") or "")
     content = _normalized_session_message_content(msg)
     if role == "user" and normalize_workspace_prefix and isinstance(content, str):
@@ -15724,8 +15729,26 @@ def _ordered_visible_mirror_run(
             relation = _visible_occurrence_relation(expected_message, state_row)
             if relation == _VISIBLE_OCCURRENCE_DIFFERENT:
                 break
-            if not same_key and relation != _VISIBLE_OCCURRENCE_SAME:
-                break
+            if not same_key:
+                if relation != _VISIBLE_OCCURRENCE_SAME:
+                    break
+                # Unequal keys are tolerated only for a genuine projection
+                # difference (rich/scalar image, workspace wrapper, compaction
+                # card).  Role and tool calls are never projection differences:
+                # two empty assistant rows in one second can call different
+                # tools, and counting them as a mirror swallowed the next turn.
+                if str(expected_message.get("role") or "") != str(
+                    state_row.get("role") or ""
+                ):
+                    break
+                if not _message_private_identity_compatible(
+                    expected_message, state_row
+                ):
+                    break
+                if _session_message_tool_calls_key(
+                    expected_message
+                ) != _session_message_tool_calls_key(state_row):
+                    break
         elif not same_key:
             break
         run += 1

@@ -1177,6 +1177,87 @@ def test_worker_history_keeps_the_new_row_after_cold_reload_and_second_continuat
     assert second_texts.count("on it") == 1, second_texts
 
 
+def test_delta_keeps_repeated_continue_after_mirrored_prefix():
+    """An exact visible-key repeat after a proved prefix is still a new turn."""
+    sidecar = [_user("continue", 1000.0), _assistant("first answer", 1001.0)]
+    state = [
+        _user("continue", 4000.0),
+        _assistant("first answer", 4001.0),
+        _user("continue", 5000.0),
+        _assistant("second answer", 5001.0),
+    ]
+    session = models.Session(
+        session_id="i9368_repeated_continue",
+        workspace="/fixture",
+        messages=list(sidecar),
+        context_messages=list(sidecar),
+        model="test-model",
+        model_provider="test-provider",
+    )
+    merged = models.reconciled_state_db_messages_for_session(
+        session, prefer_context=True, state_messages=state
+    )
+    texts = [str(m.get("content") or "") for m in merged]
+    assert texts.count("continue") == 2, texts
+    assert "first answer" in texts and "second answer" in texts, texts
+
+
+def test_worker_keeps_the_reviewed_screenshot_prose_shape(tmp_path, monkeypatch):
+    """The reviewer's exact scalar prose pair must not be treated as an image."""
+    older = _user("describe this image", 1000.0)
+    newer_text = "describe this image [screenshot] now use the red area"
+    newer = _user(newer_text, 5000.0)
+    sidecar = [older, _assistant("old answer", 1000.5)]
+    state = [newer, _assistant("new answer", 5000.5)]
+
+    reloaded = _persist_through_worker(
+        sidecar, state, "i9368_screenshot_review_shape", tmp_path, monkeypatch
+    )
+    for surface in ("messages", "context_messages"):
+        texts = _surface_texts(reloaded, surface)
+        assert newer_text in texts, (surface, texts)
+        assert texts.count("describe this image") == 1, (surface, texts)
+
+
+def test_prefix_alignment_stops_at_different_assistant_tool_calls():
+    """Unequal visible keys may be projections, never different tool calls."""
+    sidecar = [
+        _user("continue", 999.9),
+        {
+            "role": "assistant",
+            "content": "",
+            "timestamp": 1000.1,
+            "tool_calls": [
+                {"id": "call_A", "function": {"name": "shell", "arguments": "{}"}}
+            ],
+        },
+    ]
+    state = [
+        _user("continue", 1000.2),
+        {
+            "role": "assistant",
+            "content": "",
+            "timestamp": 1000.8,
+            "tool_calls": [
+                {"id": "call_B", "function": {"name": "shell", "arguments": "{}"}}
+            ],
+        },
+    ]
+    run = models._ordered_visible_mirror_run(
+        state,
+        [models._session_message_visible_key(row) for row in sidecar],
+        sidecar_visible_messages=sidecar,
+    )
+    assert run == 1, (
+        "the empty assistant rows share text and a second but call different "
+        f"tools; they must not complete a two-row mirror run (got {run})"
+    )
+    merged = _merge(sidecar, state)
+    assert sum(1 for row in merged if row.get("content") == "continue") == 2, merged
+    assert {row["tool_calls"][0]["id"] for row in merged if row.get("tool_calls")} == {
+        "call_A", "call_B"
+    }, merged
+
 def test_prefix_alignment_stops_at_a_durable_row_conflict():
     """A conflicting row id ends the aligned run instead of lending it proof.
 
