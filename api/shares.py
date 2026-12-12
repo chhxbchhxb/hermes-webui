@@ -1113,6 +1113,15 @@ class ShareBuildCancelled(Exception):
     """
 
 
+class ShareLineageTooLong(ValueError):
+    """The compression chain is too long to prove one logical conversation.
+
+    Root-only cancellation silently truncates at the walk bound, which lets the
+    original and newest sections name different roots. Refuse the operation
+    instead of publishing or revoking against incomplete ancestry.
+    """
+
+
 SHARE_OWNED_ELSEWHERE_MESSAGE = "This share link belongs to another conversation, so nothing was changed."
 _COMPRESSION_MARKERS = ("pre_compression_snapshot", "pre_compression_continuation_session_id")
 
@@ -1142,29 +1151,65 @@ _SHARE_BUILDS: dict[str, set["_ShareBuild"]] = {}
 class _ShareBuild:
     """One in-flight snapshot build and its revocation state.
 
-    ``root`` is the top of the compression chain the build belongs to, resolved
-    when the build starts (outside every lock). It is the key a revoke compares
-    against, so a build running under a continuation and a revoke issued on its
-    parent (or the reverse) name the same conversation without either side
-    scanning the session store (#9411).
+    ``root`` is kept as the convenient single-key form, but revocation uses the
+    complete ``lineage`` set. A root alone is not stable while a compression
+    chain is being edited: deleting an intermediate section changes the root a
+    later walk reaches, and a chain past the safety bound used to truncate to a
+    different root at each end. The recorded set still intersects after either
+    change, so a revoke cannot lose an already-running build (#9430 follow-up).
     """
 
-    __slots__ = ("session_id", "generation", "cancelled", "root")
+    __slots__ = ("session_id", "generation", "cancelled", "root", "lineage")
 
-    def __init__(self, session_id: str, generation: int, root: str = ""):
+    def __init__(self, session_id: str, generation: int, root: str = "", lineage=None):
         self.session_id = session_id
         self.generation = generation
         self.cancelled = False
         self.root = root or session_id
+        self.lineage = frozenset(lineage or ((session_id,) if session_id else ()))
 
 
 #: The bound on how far a lineage walk follows a compression chain.
 #:
 #: A chain is as long as its conversation, and every continuation adds one link.
 #: The cap keeps a pathological or corrupt session store from turning a revoke
-#: into an unbounded read: past it the walk returns the section it reached, which
-#: still covers every chain a real conversation builds.
+#: into an unbounded read. Past it the operation fails closed: silently
+#: truncating makes different sections resolve to different roots and lets a
+#: build publish after a successful revoke (#9430 follow-up).
 _LOGICAL_CONVERSATION_MAX_MEMBERS = 64
+
+
+def _logical_conversation_lineage(session_id: str) -> tuple[str, frozenset[str]]:
+    """Return ``(root, member_ids)`` for one compression conversation.
+
+    Forks are excluded: a fork names a source session but is a separate
+    conversation with its own link (:func:`_chain_parent`), so it is its own
+    root. Unreadable records stop the walk; cycles stop when a parent repeats.
+    A chain that still has another parent after the safety bound raises
+    :class:`ShareLineageTooLong` rather than returning incomplete ancestry.
+    """
+    sid = str(session_id or "").strip()
+    if not sid:
+        return "", frozenset()
+    current = sid
+    seen = {sid}
+    for _ in range(_LOGICAL_CONVERSATION_MAX_MEMBERS):
+        record = _session_record(current)
+        if not isinstance(record, dict):
+            return current, frozenset(seen)
+        parent = str(_chain_parent(record) or "").strip()
+        if not parent or parent in seen:
+            return current, frozenset(seen)
+        seen.add(parent)
+        current = parent
+    record = _session_record(current)
+    if isinstance(record, dict):
+        parent = str(_chain_parent(record) or "").strip()
+        if parent and parent not in seen:
+            raise ShareLineageTooLong(
+                "conversation lineage exceeds the safe limit; refusing to build or revoke a share"
+            )
+    return current, frozenset(seen)
 
 
 def logical_conversation_root(session_id: str) -> str:
@@ -1173,35 +1218,19 @@ def logical_conversation_root(session_id: str) -> str:
     A share link is published for a conversation, and compression continues that
     same conversation under a NEW session id: the continuation inherits its
     parent's link (see :func:`_link_owned_by_other_conversation`), so every
-    section of one chain is one logical conversation. Canonicalising each section
-    to the chain's root is what lets a revoke reach a build running under ANY
-    other section -- in either direction -- without scanning the session store:
-    a partial directory scan both missed continuations that sort past its bound
-    and read thousands of unrelated transcripts under the share lock (#9411).
-
-    Forks are excluded: a fork names a source session but is a separate
-    conversation with its own link (:func:`_chain_parent`), so it is its own
-    root.
-
-    Walks UP only, one sidecar per link, bounded by
-    :data:`_LOGICAL_CONVERSATION_MAX_MEMBERS`. An unreadable record stops the
-    walk rather than failing the revoke, and a cycle cannot loop it.
+    section of one chain is one logical conversation. The root remains the
+    convenient compatibility form; revocation itself compares the full lineage
+    set so ancestor deletion and the safety bound cannot make two sections of
+    the same conversation compare unequal.
     """
-    sid = str(session_id or "").strip()
-    if not sid:
-        return ""
-    current = sid
-    seen = {sid}
-    for _ in range(_LOGICAL_CONVERSATION_MAX_MEMBERS):
-        record = _session_record(current)
-        if not isinstance(record, dict):
-            break
-        parent = str(_chain_parent(record) or "").strip()
-        if not parent or parent in seen:
-            break
-        seen.add(parent)
-        current = parent
-    return current
+    root, _ = _logical_conversation_lineage(session_id)
+    return root
+
+
+def logical_conversation_members(session_id: str) -> frozenset[str]:
+    """Every section id proven to belong to ``session_id``'s conversation."""
+    _, members = _logical_conversation_lineage(session_id)
+    return members
 
 
 def _reserve_share_generation_locked(stored_generation: int = 0) -> int:
@@ -1241,12 +1270,14 @@ def begin_share_build(
     wait on it. Callers that already resolved it pass it in.
     """
     sid = str(session_id or "").strip()
-    anchor = str(root or "").strip()
-    if not anchor and sid:
-        anchor = logical_conversation_root(sid)
+    chain_root, lineage = _logical_conversation_lineage(sid)
+    anchor = str(root or "").strip() or chain_root or sid
     with _SHARE_FENCE_LOCK:
         build = _ShareBuild(
-            sid, _reserve_share_generation_locked(stored_generation), anchor or sid
+            sid,
+            _reserve_share_generation_locked(stored_generation),
+            anchor or sid,
+            lineage,
         )
         if sid:
             _SHARE_BUILDS.setdefault(sid, set()).add(build)
@@ -1277,7 +1308,9 @@ def _has_active_share_builds() -> bool:
         return bool(_SHARE_BUILDS)
 
 
-def invalidate_share_builds(session_id: str, *, root: str = "") -> None:
+def invalidate_share_builds(
+    session_id: str, *, root: str = "", lineage=None
+) -> None:
     """Cancel builds already in flight for one conversation, not future ones.
 
     The conversation here is the logical one a share link represents, not the
@@ -1287,27 +1320,35 @@ def invalidate_share_builds(session_id: str, *, root: str = "") -> None:
     contract).
 
     Only ACTIVE builds are inspected. That map holds the requests currently in
-    flight, so a revoke with nothing building costs one dict lookup and reads no
-    transcript at all -- the previous version walked the session store while
-    holding ``_SHARE_LOCK``, blocking every other publish and revoke on unrelated
-    conversation history (#9411 review). Each build records its chain root when
-    it starts, so the comparison below is memory-only and reaches a build under
-    any section of the chain, whichever section the revoke was issued on.
+    flight, so the cancellation pass is memory-only and never walks the session
+    store while holding ``_SHARE_FENCE_LOCK``. The caller resolves the bounded
+    lineage before taking ``_SHARE_LOCK``; that reads only this conversation's
+    chain, not thousands of unrelated transcripts (#9411 review). Each build
+    records the complete chain lineage when it starts; intersection survives
+    deletion of an intermediate ancestor and does not depend on both ends
+    resolving to the same root.
 
-    ``root`` is the caller's already-resolved chain root. This function never
-    reads a sidecar: when the caller has no root it falls back to the request's
-    own session id, which still cancels that section's builds.
+    ``root`` and ``lineage`` are the caller's already-resolved conversation.
+    This function never reads a sidecar. Callers that omit the lineage get the
+    same bounded, fail-closed resolution as a build start.
     """
     sid = str(session_id or "").strip()
     if not sid:
         return
-    if not _has_active_share_builds():
-        return
     anchor = str(root or "").strip() or sid
+    members = (
+        frozenset(lineage)
+        if lineage is not None
+        else logical_conversation_members(sid)
+    )
     with _SHARE_FENCE_LOCK:
         for builds in _SHARE_BUILDS.values():
             for build in tuple(builds):
-                if build.session_id == sid or build.root == anchor:
+                if (
+                    build.session_id == sid
+                    or build.root == anchor
+                    or bool(members & build.lineage)
+                ):
                     build.cancelled = True
 
 
@@ -1604,12 +1645,15 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         path = _share_path(token)
     except ValueError:
         return True  # nothing can be stored under an invalid token
-    # Resolve the chain root BEFORE taking the share lock (#9411): that walk
-    # reads sidecars, and a revoke must not block every other publish while it
-    # does. Skipped entirely when nothing is building -- the common case.
-    chain_root = (
-        logical_conversation_root(session_id) if _has_active_share_builds() else ""
-    )
+    # Resolve the complete lineage BEFORE taking the share lock (#9430): the
+    # old empty-registry shortcut raced a build that registered afterwards, and
+    # root-only comparison lost the chain when an intermediate ancestor was
+    # deleted. The walk is bounded and fails closed on an overlong chain.
+    try:
+        chain_root, chain_lineage = _logical_conversation_lineage(session_id)
+    except ShareLineageTooLong:
+        logger.warning("Refusing to revoke share %s: conversation lineage is too long", token)
+        return False
     with _SHARE_LOCK:
         try:
             raw = path.read_text(encoding="utf-8")
@@ -1642,7 +1686,7 @@ def revoke_share_owned_by(token: str, session_id: str) -> bool:
         except Exception:
             logger.warning("Failed to revoke share snapshot %s", path, exc_info=True)
             return False
-        invalidate_share_builds(session_id, root=chain_root)
+        invalidate_share_builds(session_id, root=chain_root, lineage=chain_lineage)
     return True
 
 
@@ -1651,11 +1695,14 @@ def revoke_share(session) -> bool:
     if not token:
         return False
     session_id = str(getattr(session, "session_id", "") or "").strip()
-    # Same as revoke_share_owned_by: the chain walk happens before the lock, and
-    # only when a build is actually in flight (#9411).
-    chain_root = (
-        logical_conversation_root(session_id) if _has_active_share_builds() else ""
-    )
+    # Resolve the same complete lineage as revoke_share_owned_by. The old
+    # empty-registry shortcut could miss a build registered during the revoke,
+    # and a single root diverged after an intermediate ancestor was deleted.
+    try:
+        chain_root, chain_lineage = _logical_conversation_lineage(session_id)
+    except ShareLineageTooLong:
+        logger.warning("Refusing to revoke share for %s: conversation lineage is too long", session_id)
+        return False
     with _SHARE_LOCK:
         try:
             path = _share_path(token)
@@ -1678,5 +1725,5 @@ def revoke_share(session) -> bool:
                 _share_generation_of(payload)
             )
             _write_json_atomic(path, payload)
-            invalidate_share_builds(session_id, root=chain_root)
+            invalidate_share_builds(session_id, root=chain_root, lineage=chain_lineage)
     return True

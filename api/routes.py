@@ -74,6 +74,7 @@ from api.session_events import (
 from api.gateway_restart import restart_active_profile_gateway
 from api.shares import (
     ShareBuildCancelled,
+    ShareLineageTooLong,
     ShareLinkOwnedElsewhere,
     ShareSnapshotSuperseded,
     SHARE_OWNED_ELSEWHERE_MESSAGE,
@@ -20462,7 +20463,10 @@ def handle_post(handler, parsed) -> bool:
         # process-local: a restart drops every in-flight build, and the seed
         # from the stored snapshot puts the next value strictly above it.
         build_token = str(getattr(stored_session, "share_token", "") or "").strip()
-        build = begin_share_build(sid, stored_share_generation(build_token))
+        try:
+            build = begin_share_build(sid, stored_share_generation(build_token))
+        except ShareLineageTooLong as exc:
+            return bad(handler, str(exc), 409)
         build_generation = build.generation
         try:
             snapshot_source = _share_snapshot_source_for_session(

@@ -273,6 +273,89 @@ def test_every_section_of_a_chain_shares_one_root():
     assert shares.logical_conversation_root(grandchild) == parent
 
 
+# ── Review follow-up: lineage must survive registration and deletion races ──
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_a_parent_build_registered_during_child_revoke_is_cancelled(monkeypatch):
+    """A build that starts after the empty-registry shortcut still gets cancelled.
+
+    The revoke has already resolved the child's lineage when the tombstone write
+    begins. A parent build registered at that moment must intersect that saved
+    lineage; comparing only the child's id (the old empty-root fallback) misses it.
+    """
+    import api.shares as shares
+
+    parent = _make_session(title="parent")
+    child = _child_of(parent)
+    status, payload = _post("/api/share/create", {"session_id": child})
+    assert status == 200, payload
+
+    original = shares._write_json_atomic
+    started = []
+
+    def register_during_revoke(path, value):
+        if value.get("revoked_at"):
+            started.append(shares.begin_share_build(parent))
+        return original(path, value)
+
+    monkeypatch.setattr(shares, "_write_json_atomic", register_during_revoke)
+    revoke_status, _ = _post("/api/share/revoke", {"session_id": child})
+    assert revoke_status == 200
+    assert started, "the fixture never registered the racing parent build"
+    try:
+        assert not shares.share_build_is_current(started[0]), (
+            "the parent build registered during the child revoke stayed publishable"
+        )
+    finally:
+        shares.end_share_build(started[0])
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_deleting_an_intermediate_ancestor_does_not_hide_an_active_build(monkeypatch):
+    """A ticket keeps enough ancestry to match a surviving descendant.
+
+    The build starts at P and records R -> A -> P. Deleting A makes a later
+    root walk from C stop at A, so root-only comparison (R vs A) misses the
+    still-running P build. The stored lineage intersection still contains P.
+    """
+    import api.models as models
+    import api.shares as shares
+
+    root = _make_session(title="root")
+    ancestor = _child_of(root)
+    build_sid = _child_of(ancestor)
+    descendant = _child_of(build_sid)
+    status, payload = _post("/api/share/create", {"session_id": descendant})
+    assert status == 200, payload
+
+    build = shares.begin_share_build(build_sid)
+    try:
+        (models.SESSION_DIR / f"{ancestor}.json").unlink()
+        revoke_status, _ = _post("/api/share/revoke", {"session_id": descendant})
+        assert revoke_status == 200
+        assert not shares.share_build_is_current(build), (
+            "deleting the intermediate ancestor hid the active build from revoke"
+        )
+    finally:
+        shares.end_share_build(build)
+
+
+@pytest.mark.usefixtures("isolated_state")
+def test_an_overlong_lineage_refuses_to_build_instead_of_truncating():
+    """A chain past the safety bound fails closed before a snapshot is built."""
+    import api.shares as shares
+
+    previous = _make_session(title="root")
+    for _ in range(shares._LOGICAL_CONVERSATION_MAX_MEMBERS + 6):
+        previous = _child_of(previous)
+
+    status, payload = _post("/api/share/create", {"session_id": previous})
+    assert status == 409, f"an overlong lineage was silently truncated: {payload}"
+    assert "lineage" in str(payload).lower()
+    assert not list(shares.SHARES_DIR.glob("*.json")), "a refused build wrote a snapshot"
+
+
 @pytest.mark.usefixtures("isolated_state")
 def test_a_fork_is_its_own_root():
     """A fork names a source session but is a separate conversation."""

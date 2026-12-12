@@ -737,7 +737,8 @@ def test_the_logical_conversation_walk_is_bounded(monkeypatch):
     session.save(touch_updated_at=False)
     assert shares.logical_conversation_root(sid) == sid
 
-    # A chain longer than the bound stops inside it instead of walking forever.
+    # A chain longer than the bound fails closed instead of returning a
+    # different truncated root at each end (#9430 follow-up).
     previous = sid
     for index in range(shares._LOGICAL_CONVERSATION_MAX_MEMBERS + 6):
         link = f"s_8797_chain_{index}_{uuid.uuid4().hex[:6]}"
@@ -748,9 +749,8 @@ def test_the_logical_conversation_walk_is_bounded(monkeypatch):
         record.save(touch_updated_at=False)
         previous = link
 
-    root = shares.logical_conversation_root(previous)
-    assert root != previous, "the walk never left the requested section"
-    assert root.startswith("s_8797_") or root == sid
+    with pytest.raises(shares.ShareLineageTooLong):
+        shares.logical_conversation_root(previous)
 
 
 def _shares_dir():
