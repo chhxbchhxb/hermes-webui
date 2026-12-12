@@ -2904,8 +2904,23 @@ _ROUTE_GENERATED_INTERRUPT_REASONS = frozenset(
     {
         "start_compensated",
         "post_acceptance_workspace_failure",
+        # The worker proved it had lost custody BEFORE executing. Its refusal
+        # is a replayable terminal outcome, but it is not proof that a worker
+        # ran the continuation (#7862 review round 3).
+        "goal_continuation_takeover",
     }
 )
+
+
+def _is_goal_continuation_takeover_refusal(event) -> bool:
+    """True only for the durable terminal frame of a worker that never ran."""
+    if not isinstance(event, dict) or event.get("event") != "apperror":
+        return False
+    payload = event.get("payload")
+    return isinstance(payload, dict) and (
+        payload.get("type") == "goal_continuation_takeover"
+        or payload.get("error_type") == "goal_continuation_takeover"
+    )
 
 
 def _stream_executed_durably(session_id: str, stream_id: str) -> bool:
@@ -2924,11 +2939,15 @@ def _stream_executed_durably(session_id: str, stream_id: str) -> bool:
       ``worker_started`` / ``completed`` / ``interrupted`` rows (a
       route-generated compensation row is NOT execution — see
       ``_ROUTE_GENERATED_INTERRUPT_REASONS``);
-    * the **run journal** — the SSE rows the worker emits for the stream.
+    * the **run journal** — the SSE rows the worker emits for the stream. A
+      takeover-refusal ``apperror`` (and a transport ``stream_end`` after only
+      that refusal) is terminal evidence for a worker that never started, so it
+      is deliberately excluded.
 
-    Either one present means execution happened, so the admission is spent.
-    Neither present means the process died before the worker started, so the
-    admission is still recoverable and the handoff must stay adoptable.
+    Either kind of real worker evidence present means execution happened, so
+    the admission is spent. Neither present means the process died before the
+    worker started, or the worker was refused before execution, so the admission
+    is still recoverable and the handoff must stay adoptable.
 
     Never raises: an unreadable or absent journal is simply "no evidence",
     which is the safe direction for recovery.
@@ -2969,12 +2988,37 @@ def _stream_executed_durably(session_id: str, stream_id: str) -> bool:
                 ):
                     continue
                 return True
-        # Run journal: any SSE row the worker appended for this stream.
+        # Run journal: worker-emitted SSE rows prove execution, except the
+        # takeover refusal itself. That frame is written precisely when the
+        # worker did NOT start; counting it (or the transport's subsequent
+        # stream_end) spent a still-recoverable admission on cold restore.
+        from api.run_journal import read_run_events
+
         path = _run_journal_path(sid, stream, session_dir=session_dir)
         if path.exists():
-            with open(path, "rb") as fh:
-                if fh.read(1):
+            result = read_run_events(sid, stream, session_dir=session_dir)
+            events = result.get("events") or []
+            for index, event in enumerate(events):
+                if not isinstance(event, dict):
                     return True
+                if _is_goal_continuation_takeover_refusal(event):
+                    continue
+                if event.get("event") == "stream_end" and not any(
+                    isinstance(prior, dict)
+                    and not _is_goal_continuation_takeover_refusal(prior)
+                    for prior in events[:index]
+                ):
+                    # Transport closure after a refusal carries no execution
+                    # evidence either. Any real worker row before it still
+                    # counts through the loop above.
+                    continue
+                return True
+            if result.get("malformed"):
+                return True
+            # Preserve the old fail-closed behaviour for a nonempty journal
+            # whose rows could not be parsed at all.
+            if not events and path.stat().st_size:
+                return True
     except Exception:
         logger.debug(
             "Goal continuation stream reconciliation failed for session %s "
@@ -3618,9 +3662,9 @@ def restore_goal_continuations() -> int:
                 # dropping ``_handoff_minted_at`` would make the restored handoff read
                 # as abandoned and get its receipt swept on the next pass.
                 adopted_keys = [k for k in _CONTINUATION_HANDOFF_TOKENS if k[0] == sid]
-                adopted_tokens = {
+                adopted_tokens.update({
                     k: dict(_CONTINUATION_HANDOFF_TOKENS[k]) for k in adopted_keys
-                }
+                })
                 adopted_tokens[(sid, attempt)] = dict(record)
                 for k in adopted_keys:
                     _CONTINUATION_HANDOFF_TOKENS.pop(k, None)

@@ -27,6 +27,8 @@ durable registry, real ``fcntl.flock``), reusing the round-22 worker.
 
 from __future__ import annotations
 
+import time
+
 import pytest
 
 pytestmark = pytest.mark.filterwarnings("ignore::DeprecationWarning")
@@ -673,3 +675,71 @@ class TestRound2Findings:
             assert state["pending"]["pending_started_at"] is None, state
         finally:
             owner.close()
+
+    def test_the_refusal_does_not_clear_a_newer_turn(self, procs):
+        """A late refusal owns only its own stream, not the session's current turn."""
+        sid = "sess-r23-refusal-newer-turn"
+        owner = procs("owner")
+        try:
+            assert owner.call("make_stream", stream="stream-new")["ok"]
+            assert owner.call(
+                "fake_pending_session", sid=sid, stream="stream-new"
+            )["ok"]
+            assert owner.call(
+                "refuse_taken_over",
+                sid=sid,
+                stream="stream-old",
+                attempt="att-A",
+            )["ok"]
+
+            state = owner.call("session_errors", sid=sid)
+            assert state["pending"]["active_stream_id"] == "stream-new", state
+            assert state["pending"]["pending_user_message"] == "run the next step", state
+            assert state["pending"]["pending_started_at"] == 1, state
+            assert state["errors"] == [], (
+                "the old stream's refusal was appended to the newer turn"
+            )
+        finally:
+            owner.close()
+
+    def test_the_refusal_does_not_spend_a_recoverable_handoff(self, procs):
+        """A refused worker never ran, so its terminal frame is not execution proof.
+
+        The handoff is deliberately aged past the ownership window and bound to
+        the refused stream. A cold peer must still adopt it: the refusal's
+        ``apperror`` / ``interrupted`` rows are replayable terminal evidence, but
+        they are not evidence that a worker executed the continuation.
+        """
+        sid = "sess-r23-refusal-recoverable"
+        stream = "stream-r23-refused-old"
+        owner = procs("owner")
+        peer = None
+        try:
+            assert owner.call(
+                "arm_consume", sid=sid, prompt=PROMPT, attempt="att-A"
+            )["outcome"] == "committed"
+            assert owner.call(
+                "bind", sid=sid, attempt="att-A", stream=stream
+            )["ok"]
+            assert owner.call(
+                "reage_handoff",
+                sid=sid,
+                attempt="att-A",
+                minted_at=time.time() - _TTL - 60,
+            )["ok"]
+            assert owner.call(
+                "refuse_taken_over", sid=sid, stream=stream, attempt="att-A"
+            )["ok"]
+
+            peer = procs("peer")
+            assert peer.call("restore")["restored"] == 1, (
+                "the refusal's journal rows made a never-started worker look "
+                "executed, so cold recovery dropped the continuation"
+            )
+            dump = peer.call("dump")
+            assert sid in dump["records"], dump
+            assert not any(k.startswith(sid + "\x00") for k in dump["handoffs"]), dump
+        finally:
+            for worker in (peer, owner):
+                if worker is not None:
+                    worker.close()

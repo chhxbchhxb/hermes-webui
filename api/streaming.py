@@ -14420,25 +14420,37 @@ def _refuse_taken_over_goal_worker(
             stream_id,
             exc_info=True,
         )
-    # Settle the session: the launch left pending markers behind, and this
-    # stream is the turn that will never fill them.
+    # Settle the session only if this refusal still owns the active stream. A
+    # newer turn may have started while the old worker was frozen; clearing the
+    # session by id alone would erase that successor's pending prompt and mark
+    # its stream idle. The journal above remains owned by the refused stream.
     try:
-        s = get_session(session_id)
-        if s is not None:
-            s.active_stream_id = None
-            s.pending_user_message = None
-            s.pending_attachments = []
-            s.pending_started_at = None
-            s.pending_user_source = None
-            s.messages.append(
-                {
-                    "role": "assistant",
-                    "content": f"**Goal continuation taken over:** {message}",
-                    "timestamp": int(time.time()),
-                    "_error": True,
-                }
-            )
-            s.save()
+        from api.models import LOCK, SESSIONS, _session_persist_lock, get_session
+
+        # Follow the #7881 lock order: resolve first, then persist -> LOCK.
+        # LOCK is deliberately non-reentrant, so neither get_session() nor an
+        # indexing save may run while it is held.
+        try:
+            resolved = get_session(session_id)
+        except KeyError:
+            resolved = None
+        with _session_persist_lock(session_id), LOCK:
+            s = SESSIONS.get(session_id) or resolved
+            if s is not None and getattr(s, "active_stream_id", None) == stream_id:
+                s.active_stream_id = None
+                s.pending_user_message = None
+                s.pending_attachments = []
+                s.pending_started_at = None
+                s.pending_user_source = None
+                s.messages.append(
+                    {
+                        "role": "assistant",
+                        "content": f"**Goal continuation taken over:** {message}",
+                        "timestamp": int(time.time()),
+                        "_error": True,
+                    }
+                )
+                s.save(skip_index=True)
     except Exception:
         logger.debug(
             "Failed to settle the session after a takeover refusal for stream %s",

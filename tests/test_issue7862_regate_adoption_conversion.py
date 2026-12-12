@@ -105,6 +105,7 @@ def clean_registry():
         store._RETIRED_GENERATIONS.clear()
         store._TOMBSTONES.clear()
         store._CONTINUATION_HANDOFF_TOKENS.clear()
+        store._ADOPTED_HANDOFF_SESSIONS.clear()
         store._GENERATION = 0
     store._PENDING_GOAL_FILE.unlink(missing_ok=True)
     for tmp in store._PENDING_GOAL_FILE.parent.glob("pending_goal_continuations.*.tmp"):
@@ -296,3 +297,86 @@ def test_a_failed_snapshot_write_puts_the_handoff_token_back(clean_registry, mon
         f"the recorded write error is not the one this scenario produced: "
         f"{store._LAST_WRITE_ERROR!r}"
     )
+
+
+def _arm_two_crashed_starts(store):
+    """Two independent sessions crashed after consume, before pending-start."""
+    sids = ("sess-7862-batch-a", "sess-7862-batch-b")
+    for sid in sids:
+        assert store.arm_pending_goal_continuation(sid, "Continue the standing goal.")
+        assert (
+            store.consume_pending_goal_continuation(sid, "Continue the standing goal.")
+            == store.CONSUME_COMMITTED
+        )
+        _age_handoffs(store, sid)
+    return sids
+
+
+def test_a_failed_batch_snapshot_restores_every_adopted_token(
+    clean_registry, monkeypatch
+):
+    """The undo journal must cover every session, not only the loop's last one.
+
+    The production fault is injected at the real filesystem replacement boundary.
+    Before the fix, ``adopted_tokens`` was reassigned inside the per-session loop,
+    so the earlier session stayed marked converted after the snapshot failed.
+    """
+    import errno
+
+    store = clean_registry
+    sids = _arm_two_crashed_starts(store)
+    real_replace = store.os.replace
+
+    def _fail_replace(src, dst):
+        raise OSError(errno.EIO, "test-forced batch replace failure")
+
+    monkeypatch.setattr(store.os, "replace", _fail_replace)
+    assert _cold_reload(store) == 0
+    assert "test-forced batch replace failure" in (store._LAST_WRITE_ERROR or "")
+
+    for sid in sids:
+        surviving = [k for k in store._CONTINUATION_HANDOFF_TOKENS if k[0] == sid]
+        assert surviving, f"{sid} lost its handoff after the failed batch write"
+        assert not any(
+            store._CONTINUATION_HANDOFF_TOKENS[k].get("_handoff_adopted_into_record")
+            for k in surviving
+        ), f"{sid} is still marked converted although nothing was published"
+        assert sid not in store._ADOPTED_HANDOFF_SESSIONS, (
+            f"{sid} is still in the adopted-session set after rollback"
+        )
+
+    monkeypatch.setattr(store.os, "replace", real_replace)
+
+
+def test_a_cold_restore_after_a_failed_batch_write_recovers_both(
+    clean_registry, monkeypatch
+):
+    """A failed adoption publish must leave both durable handoffs re-adoptable."""
+    import errno
+
+    store = clean_registry
+    sids = _arm_two_crashed_starts(store)
+    real_replace = store.os.replace
+
+    def _fail_replace(src, dst):
+        raise OSError(errno.EIO, "test-forced batch replace failure")
+
+    monkeypatch.setattr(store.os, "replace", _fail_replace)
+    assert _cold_reload(store) == 0
+    assert all(
+        any(k.startswith(sid + "\x00") for k in _handoffs_on_disk(store))
+        for sid in sids
+    ), "the failed publish changed the durable handoff table"
+
+    monkeypatch.setattr(store.os, "replace", real_replace)
+    assert _cold_reload(store) == 2, (
+        "a cold process could not recover both continuations after the failed write"
+    )
+    from api.config import PENDING_GOAL_CONTINUATION_RECORDS
+
+    assert all(sid in PENDING_GOAL_CONTINUATION_RECORDS for sid in sids)
+    assert not any(
+        k.startswith(sid + "\x00")
+        for sid in sids
+        for k in _handoffs_on_disk(store)
+    ), "the successful cold adoption left a durable handoff behind"
