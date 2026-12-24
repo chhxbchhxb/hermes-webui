@@ -68,8 +68,10 @@ and the catalog and live-model probes that attach a key. The ledger is built
 from the managed file alone, so an endpoint a profile adds to a managed record
 is not declared. A record whose only endpoint is not a literal URL, or a route
 with no URL, may not carry the managed credential anywhere. When a managed file
-exists but cannot be read or parsed, only credentials the profile writes itself
-are sent. A value that is one whole `${VAR}` reference belongs to the profile
+exists but cannot be read or parsed, the Agent ignores it and carries on: the
+check keeps judging against the last copy of that managed file the process could
+read, and a process that never read it has nothing managed in play. A value that
+is one whole `${VAR}` reference belongs to the profile
 environment and is not managed; use `key_env` or such a reference when profiles
 supply their own endpoint or credential.
 
@@ -84,9 +86,12 @@ reads the managed file itself.
 
 A managed record that writes no endpoint at all counts as declaring the
 provider's official endpoint as the Agent knows it: the bundled provider
-profile's `base_url`, then the built-in provider registry's address. For a
-provider the Agent has no such address for (for example `groq` and the Google
-provider), write `base_url` next to the key in the managed file. An endpoint
+profile's `base_url`, then the built-in provider registry's address, then the
+direct API base URL table, after the Agent's own provider alias normalization
+(so `x-ai`, `grok`, `kimi`, `moonshot`, `glm`, `z-ai`, `qwen`, `hf` and `openai`
+resolve like their canonical names). For a provider the Agent has no such
+address for (for example `groq` and the Google provider), write `base_url` next
+to the key in the managed file. An endpoint
 written as a `${VAR}` reference, including a managed `model.base_url: ${VAR}`,
 is not treated as declared; write the literal URL instead.
 

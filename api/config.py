@@ -4601,11 +4601,62 @@ class _UnreadableManagedConfig(dict):
     """An empty managed mapping standing for a managed file that exists but could not be read.
 
     Every reader that merges the managed file sees an empty mapping, exactly as
-    before. The managed credential check sees the marker and fails closed
-    (:func:`_managed_pair_verdict`).
+    the Agent does. The managed credential check keeps judging against the last
+    copy of that managed file the process could read
+    (:func:`_managed_route_state_for`).
     """
 
     __slots__ = ()
+
+
+# The last managed document each managed config path was read as. When a file
+# exists but cannot be read or parsed, the Agent ignores it and carries on, so
+# credential verdicts keep judging against that copy; a process that never read
+# the file has nothing managed in play and the route passes.
+_managed_last_readable: dict[str, dict] = {}
+_managed_last_readable_lock = threading.Lock()
+
+
+def _managed_config_path_key() -> str | None:
+    """The managed ``config.yaml`` path this process reads, as a plain string key."""
+    try:
+        from hermes_cli.managed_scope import get_managed_dir
+
+        directory = get_managed_dir()
+    except Exception:
+        directory = None
+    if directory is not None:
+        return str(Path(directory) / "config.yaml")
+    override = os.environ.get("HERMES_MANAGED_DIR", "").strip()
+    if not override:
+        return None
+    return str(Path(override) / "config.yaml")
+
+
+def _remember_managed_document(doc: dict) -> None:
+    """Keep ``doc`` as the last readable copy of the managed file this path reads.
+
+    An empty or absent managed document also clears the remembered copy, so a
+    later unreadable file keeps judging against what was last actually there.
+    """
+    key = _managed_config_path_key()
+    if not key:
+        return
+    with _managed_last_readable_lock:
+        if doc:
+            _managed_last_readable[key] = copy.deepcopy(doc)
+        else:
+            _managed_last_readable.pop(key, None)
+
+
+def _last_readable_managed_document() -> dict | None:
+    """The last managed document this process read from this managed path, if any."""
+    key = _managed_config_path_key()
+    if not key:
+        return None
+    with _managed_last_readable_lock:
+        remembered = _managed_last_readable.get(key)
+    return copy.deepcopy(remembered) if remembered else None
 
 
 def _managed_scope_mapping() -> dict:
@@ -4618,7 +4669,10 @@ def _managed_scope_mapping() -> dict:
             if "unexpected keyword argument 'strict'" not in str(exc):
                 raise
             data = load_managed_config()  # older Agent reader
-        return data if isinstance(data, dict) else {}
+        if isinstance(data, dict):
+            _remember_managed_document(data)
+            return data
+        return {}
     except ImportError:
         return {}
     except Exception:
@@ -4800,12 +4854,25 @@ def _official_route_key(provider: object) -> str:
     """The provider's official endpoint as the Agent knows it, compared like any endpoint.
 
     The bundled provider profile's ``base_url`` first, then the built-in
-    registry's ``inference_base_url``. Empty when the Agent knows none.
+    registry's ``inference_base_url``, then the direct API base URL table, after
+    the Agent's own provider alias normalization. Empty when the Agent knows
+    none.
     """
     name = str(provider or "").strip()
-    for candidate in dict.fromkeys((name, name.lower())):
-        if not candidate:
-            continue
+    candidates: list[str] = []
+    for candidate in (name, name.lower()):
+        if candidate and candidate not in candidates:
+            candidates.append(candidate)
+    if name:
+        try:
+            from hermes_cli.models import normalize_provider
+
+            normalized = str(normalize_provider(name) or "").strip()
+        except Exception:
+            normalized = ""
+        if normalized and normalized not in candidates:
+            candidates.append(normalized)
+    for candidate in candidates:
         url = ""
         try:
             from providers import bundled_profile
@@ -4818,6 +4885,13 @@ def _official_route_key(provider: object) -> str:
                 from hermes_cli.auth import PROVIDER_REGISTRY
 
                 url = getattr(PROVIDER_REGISTRY.get(candidate), "inference_base_url", "") or ""
+            except Exception:
+                url = ""
+        if not url:
+            try:
+                from hermes_cli.runtime_provider_custom import _DIRECT_API_BASE_URLS
+
+                url = _DIRECT_API_BASE_URLS.get(candidate, "") or ""
             except Exception:
                 url = ""
         key = _managed_route_key(url) if isinstance(url, str) else ""
@@ -4915,23 +4989,20 @@ class _ManagedRouteState:
     """What the managed credential check needs: the ledger and the profile's own values.
 
     Holds keyed fingerprints only, so neither its repr nor a log line can carry a
-    credential. ``unreadable`` is set when a managed file exists but could not be
-    read or parsed; the check then lets through only the profile's own values.
+    credential.
     """
 
-    __slots__ = ("ledger", "own", "unreadable")
+    __slots__ = ("ledger", "own")
 
-    def __init__(self, ledger: dict, own: frozenset, unreadable: bool = False):
+    def __init__(self, ledger: dict, own: frozenset):
         self.ledger = ledger
         self.own = own
-        self.unreadable = unreadable
 
     def __bool__(self) -> bool:
-        return bool(self.ledger) or self.unreadable
+        return bool(self.ledger)
 
     def __repr__(self) -> str:
-        state = ", unreadable" if self.unreadable else ""
-        return f"<managed route state: {len(self.ledger)} kinds{state}>"
+        return f"<managed route state: {len(self.ledger)} kinds>"
 
     def owns(self, text: str) -> bool:
         """True when ``text`` is written literally in the profile's own files."""
@@ -4968,12 +5039,16 @@ def _normalized_managed_document(doc: dict) -> dict:
 
 def _managed_route_state_for(doc: dict, home=None) -> _ManagedRouteState:
     """Fingerprint one managed document read (empty without a managed file)."""
-    unreadable = isinstance(doc, _UnreadableManagedConfig)
+    if isinstance(doc, _UnreadableManagedConfig):
+        # The managed file is present but unreadable now. The Agent ignores it
+        # and carries on, so keep judging against the last copy this process
+        # could read; with no earlier copy, nothing managed is in play.
+        doc = _last_readable_managed_document() or {}
     ledger = _managed_credential_ledger(_normalized_managed_document(doc)) if doc else {}
-    if not ledger and not unreadable:
+    if not ledger:
         return _ManagedRouteState({}, frozenset())
     own = _profile_own_values(home if home is not None else _active_profile_home())
-    return _ManagedRouteState(ledger, own, unreadable)
+    return _ManagedRouteState(ledger, own)
 
 
 def _build_managed_route_state(home=None) -> _ManagedRouteState:
@@ -5039,10 +5114,6 @@ def _managed_text_holders(table: dict, kind: str, text: str) -> list:
     return found
 
 
-# The holder label of a refusal made because the managed file could not be read.
-_MANAGED_UNREADABLE_HOLDER = "an unreadable managed config"
-
-
 def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: object) -> str | None:
     """The managed holder whose credential may not go to ``url``; ``None`` when allowed."""
     if credential is None or not state:
@@ -5052,8 +5123,6 @@ def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: ob
         if command is None:
             return None
         if command is _UNREADABLE_COMMAND:
-            if state.unreadable:
-                return _MANAGED_UNREADABLE_HOLDER
             return "a key_cmd credential" if state.ledger.get("cmd") else None
         kind, text = "cmd", str(command).strip()
     else:
@@ -5065,12 +5134,6 @@ def _managed_text_verdict(state: _ManagedRouteState, kind: str, text: str, url: 
     """:func:`_managed_pair_verdict` for a literal (``"lit"``) or ``key_cmd`` (``"cmd"``) text."""
     if not text:
         return None
-    if state.unreadable:
-        # A managed file exists but could not be read, so which values it holds
-        # is unknown: only a value the profile writes itself may be sent.
-        if not _managed_secret_usable(text) or state.owns(text):
-            return None
-        return _MANAGED_UNREADABLE_HOLDER
     table = state.ledger.get(kind)
     if not table:
         return None
@@ -5111,35 +5174,21 @@ def _credential_pool_rows(pool: object) -> list[tuple[object, object]]:
 
 _MANAGED_ROUTE_MESSAGE = "The managed credential has no matching administrator-configured endpoint."
 _MANAGED_ROUTE_HINT = "Pin the provider endpoint alongside its managed credential, or use a profile-scoped key_env."
-_MANAGED_UNREADABLE_MESSAGE = (
-    "The managed configuration could not be read, so only a credential written in this profile's own files can be used."
-)
-_MANAGED_UNREADABLE_HINT = (
-    "Ask the administrator to fix the managed config file, or write the key in this profile's config.yaml or .env."
-)
 
 
 def _managed_route_refusal(provider: object, holder: str) -> dict:
     """The refusal verdict for a route the managed credential check stops."""
-    unreadable = holder == _MANAGED_UNREADABLE_HOLDER
-    if unreadable:
-        logger.warning(
-            "Refusing the %s route: the managed config could not be read and the "
-            "credential is not written in the profile's own files",
-            provider or "provider",
-        )
-    else:
-        logger.warning(
-            "Refusing the %s route: a credential from the managed config (%s) "
-            "is not declared for this endpoint",
-            provider or "provider",
-            holder,
-        )
+    logger.warning(
+        "Refusing the %s route: a credential from the managed config (%s) "
+        "is not declared for this endpoint",
+        provider or "provider",
+        holder,
+    )
     return {
         "reason": CUSTOM_ROUTE_NO_CREDENTIAL,
         "provider": provider,
-        "message": _MANAGED_UNREADABLE_MESSAGE if unreadable else _MANAGED_ROUTE_MESSAGE,
-        "hint": _MANAGED_UNREADABLE_HINT if unreadable else _MANAGED_ROUTE_HINT,
+        "message": _MANAGED_ROUTE_MESSAGE,
+        "hint": _MANAGED_ROUTE_HINT,
     }
 
 
@@ -5367,12 +5416,7 @@ def managed_credential_allows(credential: object, url: object) -> bool:
     """True when ``credential`` may be sent to ``url`` (for probes that attach one)."""
     state = _current_managed_route_state()
     holder = _managed_pair_verdict(state, credential, url) if state else None
-    if holder == _MANAGED_UNREADABLE_HOLDER:
-        logger.warning(
-            "Skipping a probe: the managed config could not be read and the credential "
-            "is not written in the profile's own files",
-        )
-    elif holder is not None:
+    if holder is not None:
         logger.warning(
             "Skipping a probe: a credential from the managed config (%s) is not declared for this endpoint",
             holder,

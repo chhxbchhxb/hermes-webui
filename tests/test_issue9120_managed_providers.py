@@ -1715,6 +1715,27 @@ def test_a_provider_without_a_known_official_endpoint_needs_a_declared_one(insta
     assert config.raise_for_custom_provider_route(route) is route
 
 
+@pytest.mark.parametrize(
+    "provider, official",
+    [
+        ("openai", "https://api.openai.com/v1"),
+        ("x-ai", "https://api.x.ai/v1"),
+        ("kimi", "https://api.moonshot.ai/v1"),
+        ("glm", "https://api.z.ai/api/paas/v4"),
+        ("hf", "https://router.huggingface.co/v1"),
+    ],
+    ids=["openai", "x-ai", "kimi", "glm", "hf"],
+)
+def test_a_provider_alias_without_an_endpoint_declares_the_canonical_official_one(
+    installation, provider, official
+):
+    _manage(installation, {"providers": {provider: {"api_key": KEY}}})
+    route = _route(official, KEY, provider=provider)
+    assert config.raise_for_custom_provider_route(route) is route
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(_route(OTHER, KEY, provider=provider))
+
+
 def test_a_record_with_a_reference_endpoint_does_not_fall_back_to_the_official_one(
     installation, monkeypatch
 ):
@@ -1761,14 +1782,17 @@ def test_a_scope_reads_the_managed_file_once_for_all_of_its_verdicts(installatio
 
 
 @pytest.mark.parametrize("damage", ["directory", "malformed", "not-a-mapping"])
-def test_an_unreadable_managed_file_lets_only_the_profiles_own_credentials_through(
-    installation, monkeypatch, damage
-):
+def test_an_unreadable_managed_file_keeps_the_last_readable_copy(installation, monkeypatch, damage):
     monkeypatch.setenv("FIXTURE_SERVER_COPY", KEY)
     write_yaml(
         installation.profile,
         {**SELECTION, "providers": {"mine": {"api_key": "profile-own-key", "base_url": OTHER}}},
     )
+    _manage(installation, {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}})
+    # The managed file is read once while it is readable; that copy is what the
+    # check keeps judging against after the file can no longer be read.
+    initial = _route(URL, KEY)
+    assert config.raise_for_custom_provider_route(initial) is initial
     installation.managed.unlink()
     if damage == "directory":
         installation.managed.mkdir()
@@ -1787,13 +1811,44 @@ def test_an_unreadable_managed_file_lets_only_the_profiles_own_credentials_throu
         for keyless in (None, "no-key-required"):
             route = _route(OTHER, keyless)
             assert config.raise_for_custom_provider_route(route) is route
+        # The remembered copy still holds the managed key to its declared endpoint.
         with pytest.raises(config.CustomProviderRouteError) as excinfo:
-            config.raise_for_custom_provider_route(_route(URL, KEY))
-        assert excinfo.value.message == config._MANAGED_UNREADABLE_MESSAGE
+            config.raise_for_custom_provider_route(_route(OTHER, KEY))
+        assert excinfo.value.message == config._MANAGED_ROUTE_MESSAGE
         assert excinfo.value.reason == config.CUSTOM_ROUTE_NO_CREDENTIAL
         assert KEY not in str(excinfo.value) + excinfo.value.hint
-        assert not config.managed_credential_allows(KEY, URL)
+        assert config.raise_for_custom_provider_route(_route(URL, KEY)) == _route(URL, KEY)
+        assert not config.managed_credential_allows(KEY, OTHER)
+        assert config.managed_credential_allows(KEY, URL)
         assert config.managed_credential_allows("profile-own-key", OTHER)
+
+    check()
+    with config.managed_provider_read_scope():
+        check()
+
+
+@pytest.mark.parametrize("damage", ["directory", "malformed", "not-a-mapping"])
+def test_an_unreadable_managed_file_with_no_readable_copy_lets_every_route_through(
+    installation, monkeypatch, damage
+):
+    write_yaml(installation.profile, SELECTION)
+    # Never read while readable: the Agent ignores a managed file it cannot read
+    # and carries on, so nothing managed is in play for this process.
+    installation.managed.unlink()
+    if damage == "directory":
+        installation.managed.mkdir()
+    elif damage == "malformed":
+        installation.managed.write_text("providers: [unclosed\n", encoding="utf-8")
+    else:
+        installation.managed.write_text("- a list\n", encoding="utf-8")
+    config.reload_config()
+    config.invalidate_models_cache()
+
+    def check():
+        for key in (KEY, "profile-own-key"):
+            route = _route(OTHER, key)
+            assert config.raise_for_custom_provider_route(route) is route
+            assert config.managed_credential_allows(key, OTHER)
 
     check()
     with config.managed_provider_read_scope():
