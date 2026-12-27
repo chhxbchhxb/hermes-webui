@@ -377,3 +377,39 @@ def test_named_profile_server_env_only_key_env_stays_rejected(
         profiles.clear_request_profile()
     assert status == 400
     assert built == []
+
+
+def test_profile_owned_keyless_route_keeps_its_placeholder_when_managed_names_it(
+    installation, monkeypatch, tmp_path
+):
+    """A skipped managed record must not change a profile keyless placeholder."""
+    write_yaml(
+        installation.profile,
+        {
+            "model": {"provider": "custom:mine", "default": "m1"},
+            "providers": {"mine": {"base_url": MINE, "model": "m1"}},
+        },
+    )
+    _manage(
+        installation,
+        {"providers": {"mine": {"base_url": URL, "api_key": KEY}}},
+    )
+    status, _type, built = chat_as(monkeypatch, tmp_path, "m1", "custom:mine")
+    assert status == 200
+    assert built == [("m1", MINE, config.KEYLESS_CUSTOM_API_KEY)]
+
+
+def test_profile_own_values_uses_the_external_config_path(installation, monkeypatch, tmp_path):
+    """The literal-owner exemption reads the same named-profile source as the view."""
+    outer = tmp_path / "outside-profile.yaml"
+    write_yaml(outer, {"providers": {"mine": {"api_key": PROFILE_KEY}}})
+    named = installation.home / "profiles" / "named"
+    named.mkdir(parents=True)
+    write_yaml(named / "config.yaml", {})
+    monkeypatch.setenv("HERMES_CONFIG_PATH", str(outer))
+    profiles.set_request_profile("named")
+    try:
+        own = config._profile_own_values(named)
+    finally:
+        profiles.clear_request_profile()
+    assert config._managed_fingerprint("own", PROFILE_KEY) in own

@@ -5254,7 +5254,11 @@ def _profile_own_values(home) -> frozenset:
     try:
         from api.profiles import _read_profile_dotenv, load_profile_config
 
-        path = isolated_profile_config_path(home)
+        # The credential owner is the same raw source the managed read view
+        # uses. A named profile under HERMES_CONFIG_PATH must not lose its
+        # literal-value exemption just because the managed scope is active.
+        source = _profile_home_config_source(home, isolate_config_override=False)
+        path = _get_config_path() if source is _AMBIENT_CONFIG else source
         visit(load_profile_config(home, raw=True, config_path=path) if path is not None else {})
         visit(list(_read_profile_dotenv(Path(home).expanduser()).values()))
     except Exception:
@@ -6357,11 +6361,18 @@ MANAGED_KEYLESS_API_KEY = "no-key-required"
 def _keyless_placeholder(custom: dict) -> str:
     """The keyless placeholder for the endpoint of ``custom``'s record.
 
-    :data:`KEYLESS_CUSTOM_API_KEY` for a record the profile declares itself;
+    :data:`KEYLESS_CUSTOM_API_KEY` for a record the profile declares itself,
+    including a profile-owned route whose managed record was skipped.
     :data:`MANAGED_KEYLESS_API_KEY` when the managed config of the current read
-    scope declares the record's endpoint (managed values win per leaf, so the
-    endpoint in use is the managed one).
+    scope supplies the record's endpoint.
     """
+    pid = str(custom.get("provider_id") or "").strip()
+    owned = getattr(_thread_ctx, "managed_profile_owned_provider_slugs", None) or ()
+    if pid and any(
+        _provider_identity_forms(pid) & _provider_identity_forms(slug)
+        for slug in owned
+    ):
+        return KEYLESS_CUSTOM_API_KEY
     scope = getattr(_thread_ctx, "managed_scope", None)
     managed = scope[1].get("providers") if scope and isinstance(scope[1], dict) else None
     if not isinstance(managed, dict) or not managed:
