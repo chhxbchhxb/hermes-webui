@@ -1362,7 +1362,17 @@ def test_a_key_cmd_source_without_cache_identity_is_still_recognised(installatio
         config.raise_for_custom_provider_route(
             _route(OTHER, SourceWithoutIdentity(command, "x"), provider="custom")
         )
-    # A callable that is not a key_cmd source is not judged.
+    # A callable that is not a key_cmd source cannot be confirmed safe when the
+    # managed file declares a key_cmd: containment fails closed (AGENTS.md).
+    with pytest.raises(config.CustomProviderRouteError):
+        config.raise_for_custom_provider_route(
+            _route(OTHER, lambda: "minted-elsewhere", provider="custom")
+        )
+    # Without a key_cmd in the managed file the same callable stays allowed.
+    _manage(
+        installation,
+        {"providers": {"example-relay": {"api_key": KEY, "base_url": URL}}},
+    )
     route = _route(OTHER, lambda: "minted-elsewhere", provider="custom")
     assert config.raise_for_custom_provider_route(route) is route
 

@@ -4741,6 +4741,12 @@ _ENV_REFERENCE_RE = re.compile(r"\$\{[^{}]+\}")
 _COMMAND_IDENTITY_PREFIX = "cmd:"
 # A command credential whose command cannot be read without running it.
 _UNREADABLE_COMMAND = object()
+# A callable explicitly tagged by the Agent as a known non-command source:
+# containment needs nothing from it.
+_NON_COMMAND_CREDENTIAL = object()
+# The router's named record for a provider could not be read: the key the
+# Agent's router would attach is unknown, so containment fails closed.
+_UNREADABLE_ROUTER_RECORD = object()
 # A managed value is looked for INSIDE a longer credential only from this length
 # on. A shorter one counts only when it is the whole credential: short values
 # (a local server's throwaway key, a fixed prefix) are common in keys that a
@@ -5136,22 +5142,48 @@ def _current_managed_route_state() -> _ManagedRouteState:
 def _command_credential_command(credential: object):
     """The command behind a ``key_cmd`` token source, read without running it.
 
-    ``None`` for any other callable. A token source whose command cannot be read
-    returns :data:`_UNREADABLE_COMMAND`, which fails closed when the managed file
-    declares a ``key_cmd``.
+    A callable explicitly tagged by the Agent as a known non-command source
+    returns :data:`_NON_COMMAND_CREDENTIAL`. ``None`` means the callable cannot
+    be confirmed either way — its source class is unknown, its command cannot
+    be read, or an identity accessor is unreadable — and containment fails
+    closed when the managed file declares a ``key_cmd``. A known token source
+    whose command cannot be read returns :data:`_UNREADABLE_COMMAND`, which
+    fails closed the same way.
     """
-    identity = getattr(credential, "cache_identity", None)
+    try:
+        identity = getattr(credential, "cache_identity", None)
+    except Exception:
+        identity = None
     if isinstance(identity, str) and identity.startswith(_COMMAND_IDENTITY_PREFIX):
         return identity[len(_COMMAND_IDENTITY_PREFIX):]
     try:
         from agent.command_token_source import CommandTokenSource
     except ImportError:
-        return None
-    if not isinstance(credential, CommandTokenSource):
-        return None
-    # Agents older than ``cache_identity`` keep the command on the instance.
-    command = getattr(credential, "_command", None)
-    return command if isinstance(command, str) else _UNREADABLE_COMMAND
+        CommandTokenSource = None
+    if CommandTokenSource is not None and isinstance(credential, CommandTokenSource):
+        # Agents older than ``cache_identity`` keep the command on the instance.
+        try:
+            command = getattr(credential, "_command", None)
+        except Exception:
+            command = None
+        return command if isinstance(command, str) else _UNREADABLE_COMMAND
+    # Other Agent credential builders (Entra ID, Vertex OAuth, MiniMax OAuth)
+    # carry an explicit source tag. Trust only those known non-command tags;
+    # an arbitrary string identity is not proof that a callable is not key_cmd.
+    try:
+        from agent import credential_source as sources
+
+        source = getattr(credential, sources.SOURCE_ATTR, None)
+        known_non_command = {
+            sources.ENTRA_ID, sources.VERTEX_OAUTH, sources.MINIMAX_OAUTH,
+        }
+    except (ImportError, AttributeError):
+        source = None
+        known_non_command = set()
+    except Exception:
+        source = None
+        known_non_command = set()
+    return _NON_COMMAND_CREDENTIAL if source in known_non_command else None
 
 
 def _managed_text_holders(table: dict, kind: str, text: str) -> list:
@@ -5185,9 +5217,15 @@ def _managed_pair_verdict(state: _ManagedRouteState, credential: object, url: ob
         return None
     if callable(credential):
         command = _command_credential_command(credential)
-        if command is None:
+        if command is _NON_COMMAND_CREDENTIAL:
+            # An Agent-tagged non-command source: there is nothing to hold to
+            # an endpoint.
             return None
-        if command is _UNREADABLE_COMMAND:
+        if command is None or command is _UNREADABLE_COMMAND:
+            # The command behind the callable cannot be read. When the managed
+            # file declares a key_cmd, the callable cannot be ruled out as one
+            # of those credentials: fail closed (AGENTS.md). Without a key_cmd
+            # in the ledger nothing managed could leak, so it stays allowed.
             return "a key_cmd credential" if state.ledger.get("cmd") else None
         kind, text = "cmd", str(command).strip()
     else:
@@ -5215,16 +5253,23 @@ def _managed_text_verdict(state: _ManagedRouteState, kind: str, text: str, url: 
     return None
 
 
-def _credential_pool_rows(pool: object) -> list[tuple[object, object]]:
-    """``(credential, endpoint)`` for each row of a credential pool; never mints."""
+def _credential_pool_rows(pool: object) -> list[tuple[object, object]] | None:
+    """``(credential, endpoint)`` for each row of a credential pool; never mints.
+
+    ``None`` when the pool is present but its rows cannot be read: the route
+    carries a pool whose contents are unknown, so containment fails closed.
+    ``[]`` only when there is no pool at all, or a pool that is known empty.
+    """
+    if pool is None:
+        return []
     entries = getattr(pool, "entries", None)
     if not callable(entries):
-        return []
+        return None
     try:
         rows = list(entries())
     except Exception:
         logger.debug("credential pool rows unreadable for the managed credential check")
-        return []
+        return None
     pairs = []
     for row in rows:
         try:
@@ -5284,7 +5329,9 @@ def _router_named_record(provider: object) -> dict | None:
         from hermes_cli.config import _deep_merge
         from hermes_cli.runtime_provider_custom import _get_named_custom_provider
     except ImportError:
-        return None
+        # The named-record reader is unreadable: the key the Agent's router
+        # would attach is unknown, so containment fails closed.
+        return _UNREADABLE_ROUTER_RECORD
     original = name.lower()
     normalized = original
     dedicated: object = ()
@@ -5310,6 +5357,9 @@ def _router_named_record(provider: object) -> dict | None:
                 return record
     except Exception:
         logger.debug("named provider record not read for the managed credential check")
+        # The lookup raised: absence cannot be confirmed, so containment fails
+        # closed instead of reading the record as absent.
+        return _UNREADABLE_ROUTER_RECORD
     return None
 
 
@@ -5361,7 +5411,13 @@ def _managed_bundle_holder(state: _ManagedRouteState, bundle: dict, *, fallback_
     """
     base_url = bundle.get("base_url")
     pairs = [(bundle.get("api_key"), base_url)]
-    pairs.extend((key, url or base_url) for key, url in _credential_pool_rows(bundle.get("credential_pool")))
+    pool_rows = _credential_pool_rows(bundle.get("credential_pool"))
+    if pool_rows is None:
+        # The route carries a credential pool whose rows cannot be read: the
+        # pool cannot be ruled out as holding a managed credential, so the
+        # route fails closed (AGENTS.md).
+        return "a credential pool"
+    pairs.extend((key, url or base_url) for key, url in pool_rows)
     for credential, url in pairs:
         holder = _managed_pair_verdict(state, credential, url)
         if holder is not None:
@@ -5372,6 +5428,10 @@ def _managed_bundle_holder(state: _ManagedRouteState, bundle: dict, *, fallback_
     # The Agent uses a pair it is given only when both halves are set; without
     # one (and for a fallback switch) its router attaches the key itself.
     record = _router_named_record(bundle.get("provider"))
+    if record is _UNREADABLE_ROUTER_RECORD:
+        # The router's named record could not be read: the key it would attach
+        # is unknown, so the route fails closed (AGENTS.md).
+        return "the router's named record"
     if record is None:
         return None
     if primary:
