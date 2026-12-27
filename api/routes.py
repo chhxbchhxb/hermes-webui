@@ -28579,6 +28579,19 @@ def _handle_live_models(handler, parsed):
         # works even when hermes_cli is not on sys.path.
         from api.config import _resolve_provider_alias, _custom_provider_identity_disabled
         provider = _resolve_provider_alias(provider)
+        from api.config import (
+            _configured_model_ids,
+            _managed_catalog_record,
+            _provider_models_are_discovered_catalog,
+        )
+        _managed_record = _managed_catalog_record(provider)
+        _managed_allowlist_ids = []
+        if (
+            provider != "copilot"
+            and isinstance(_managed_record, dict)
+            and not _provider_models_are_discovered_catalog(_managed_record)
+        ):
+            _managed_allowlist_ids = _configured_model_ids(_managed_record.get("models"))
         # Explicit native disable outranks cached/external catalogs and persisted
         # pools alike. An absent config identity may still browse its own pool.
         if _custom_provider_identity_disabled(provider, cfg):
@@ -28683,6 +28696,8 @@ def _handle_live_models(handler, parsed):
                         custom_provider_entry = _cp
                     _config_ids.extend(_custom_provider_model_ids(_cp))
                     _allowlist_ids.extend(_custom_provider_allowlist_ids(_cp))
+            if _managed_allowlist_ids:
+                _allowlist_ids = list(_managed_allowlist_ids)
             
             # Always try live fetch for custom providers — config entries are a
             # fallback, not a replacement.  The live endpoint should return ALL
@@ -28839,6 +28854,14 @@ def _handle_live_models(handler, parsed):
         if not ids:
             from api.config import _PROVIDER_MODELS as _pm
             ids = [m["id"] for m in _pm.get(provider, [])]
+        if _managed_allowlist_ids and not (
+            provider == "custom" or provider.startswith("custom:")
+        ):
+            _allowed = set(_managed_allowlist_ids)
+            ids = [mid for mid in ids if mid in _allowed]
+            for mid in _managed_allowlist_ids:
+                if mid not in ids:
+                    ids.append(mid)
         if not ids:
             return _finish({"provider": provider, "models": [], "count": 0})
 

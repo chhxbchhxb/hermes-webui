@@ -3457,6 +3457,45 @@ def _managed_provider_view(home, managed):
         _thread_ctx.block_process_env_fallback = previous_block
 
 
+def _managed_catalog_record(provider_id: object) -> dict | None:
+    """The managed record that owns this provider's picker model allowlist."""
+    name = str(provider_id or "").strip()
+    if not name:
+        return None
+    document = _current_managed_document()
+    providers = document.get("providers") if isinstance(document, dict) else None
+    if not isinstance(providers, dict):
+        return None
+    canonical = _canonicalise_provider_id(name)
+    for key, record in providers.items():
+        if not isinstance(record, dict):
+            continue
+        if key == name or (
+            canonical and _canonicalise_provider_id(str(key)) == canonical
+        ):
+            return record
+    return None
+
+
+def _catalog_provider_cfg(provider_id: object) -> dict:
+    """Keep a managed models-only allowlist without making its record a route."""
+    provider_cfg = _get_provider_cfg(provider_id)
+    managed = _managed_catalog_record(provider_id)
+    if (
+        not isinstance(provider_cfg, dict)
+        or "models" in provider_cfg
+        or not isinstance(managed, dict)
+        or "models" not in managed
+    ):
+        return provider_cfg
+    merged = copy.deepcopy(provider_cfg)
+    merged["models"] = copy.deepcopy(managed["models"])
+    for flag in ("models_discovered", "discover_models"):
+        if flag in managed:
+            merged[flag] = copy.deepcopy(managed[flag])
+    return merged
+
+
 def _provider_read_config(*, refresh=False):
     view = getattr(_thread_ctx, "provider_read_config", None)
     return view if view is not None else (get_config() if refresh else cfg)
@@ -10031,7 +10070,7 @@ def _static_models_catalog_without_live_probes() -> dict:
 
             provider_name = _PROVIDER_DISPLAY.get(pid, pid.replace("-", " ").title())
             raw_key = canonical_to_raw_provider_key.get(pid, pid)
-            provider_cfg = _get_provider_cfg(raw_key)
+            provider_cfg = _catalog_provider_cfg(raw_key)
             raw_models = []
             if (
                 isinstance(provider_cfg, dict)
@@ -13641,7 +13680,7 @@ def get_available_models(*, prefer_cache: bool = False, force_refresh: bool = Fa
                     # (#2245).  Fall back to the canonical pid for providers
                     # that appear in _PROVIDER_MODELS but not in cfg.
                     _raw_key = _canonical_to_raw_provider_key.get(pid, pid)
-                    provider_cfg = _get_provider_cfg(_raw_key)
+                    provider_cfg = _catalog_provider_cfg(_raw_key)
                     raw_models = []
 
                     # User-configured model allowlists are explicit local

@@ -49,6 +49,11 @@ back through Settings. Only the managed `providers` mapping is merged into this
 view — a managed `custom_providers:` list or `model:` block is not applied by the
 scope.
 
+A managed record with no endpoint does not become a provider route on its own. Its
+`models` list still acts as the administrator's picker allowlist for a provider the
+profile already selects or authenticates; it does not add a new provider group.
+`models_discovered: true` remains metadata rather than an allowlist.
+
 WebUI checks the credential a route carries against the managed file before it
 sends that credential. The rule: a credential that comes from the managed file
 may go only to an endpoint that the same managed holder declares in that file
