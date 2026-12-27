@@ -33,7 +33,7 @@ the fingerprint captured at publish time.
 
 | Axis | Identity | Why it is fingerprinted this way |
 | --- | --- | --- |
-| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. When the managed overlay defines `providers`, the axis pins the profile's own `config.yaml` — the file the managed view reads — instead of a `HERMES_CONFIG_PATH` override, which the Agent never reads. |
+| `config_yaml` | stat identity: `mtime_ns` + size (`_models_cache_file_fingerprint`) | The file is rewritten only on deliberate user edits, and any edit can change the provider/model set, so the cheap conservative identity wins. When the managed overlay defines `providers`, the axis follows the same config source the managed view reads: the ambient `HERMES_CONFIG_PATH` override when one applies, otherwise the active profile's `config.yaml`. |
 | `managed_config` (when present) | Managed file path, mtime/ctime in nanoseconds, size and inode; no file contents | The catalog also reads administrator-pinned provider leaves. Edits, creation and removal must invalidate the catalog even when the profile file is untouched. With no managed file, the legacy fingerprint is unchanged. |
 | `auth_json` | content hash with a volatile-key deny-list (`_auth_store_semantic_fingerprint`, `_AUTH_FINGERPRINT_VOLATILE_KEYS`) | The credential store is rewritten roughly every 14 minutes by credential-pool / OAuth refresh; none of those rotating fields feed `detected_providers` or the returned catalog, and stat identity made the 24h cache churn on every refresh (RCA `t_d127953d` / `t_16551f61`). |
 | `env` | `[key, HMAC-SHA256(signing key, value)]` per non-empty `.env` entry, parsed by `providers._load_env_file` (`_models_cache_env_fingerprint`); plaintext values are never recorded | Env keys decide `detected_providers` and values such as `LM_BASE_URL` decide which endpoint is probed, so both key and value changes invalidate. |
@@ -47,12 +47,26 @@ The managed `providers` overlay is request-owned. Catalog and chat expand refere
 and resolve `key_env` using the consuming profile; they do not write the overlay
 back through Settings. Only the managed `providers` mapping is merged into this
 view — a managed `custom_providers:` list or `model:` block is not applied by the
-scope.
+scope. The raw profile source is the same one the catalog reads without a managed
+file, including an applicable `HERMES_CONFIG_PATH` override.
 
-A managed record with no endpoint does not become a provider route on its own. Its
-`models` list still acts as the administrator's picker allowlist for a provider the
-profile already selects or authenticates; it does not add a new provider group.
-`models_discovered: true` remains metadata rather than an allowlist.
+Provider identity is compared across the resolver's spellings: a raw key, a
+record's `name`, a `custom:<slug>` id and a vendor alias can name the same
+provider. A profile record that already owns an endpoint wins as a whole: the
+managed record for that identity is not merged, not even when both names name
+the same URL. This applies to an endpoint in `model.base_url`, a `providers:` row
+or a `custom_providers:` row. `model.api` is a credential field, not an endpoint.
+A managed record fills a same-identity profile record that has no endpoint; it
+does not create a second record for that identity.
+
+A managed record that introduces a new provider joins the routing view only when
+it names an endpoint. That added provider can route when it is the active
+provider or when the model is explicitly qualified as `@provider:model`; its
+`models` list never claims an unrelated bare model for another provider. A
+managed record with no endpoint does not become a provider route on its own. Its
+`models` list still acts as the administrator's picker allowlist for a provider
+the profile already selects or authenticates; it does not add a new provider
+group. `models_discovered: true` remains metadata rather than an allowlist.
 
 WebUI checks the credential a route carries against the managed file before it
 sends that credential. The rule: a credential that comes from the managed file
@@ -65,6 +79,21 @@ source, never run) and every credential pool row. A managed value matches when
 it is the whole credential; one of 16 characters or more also matches inside a
 longer credential. A value the profile writes literally in its own
 `config.yaml` or `.env` is the profile's own and passes.
+
+Unknown credential state is not the same as no credential. When the managed
+ledger declares a `key_cmd`, a callable whose command source cannot be read
+fails closed; an Agent-tagged non-command source is known safe. A credential
+pool whose `entries` cannot be read, and a named-router record whose lookup
+fails, also fail closed rather than being treated as empty. A genuinely absent
+pool, an empty readable pool, a dedicated provider branch and a router lookup
+that confirms no record keep their existing allow behavior.
+
+A static `api_key` / `${ENV}` / `key_env` credential wins over `key_cmd` on the
+same record; `key_cmd` is used only when no static credential resolved, and a
+credential pool still takes precedence. For a profile-owned route whose managed
+record was skipped, credential-pool resolution reads the same WebUI view as the
+route. That prevents the Agent's managed-wins overlay from reseeding a managed
+key beside the profile's endpoint and key.
 
 The check runs for streaming and sync chat, the 401 self-heal retries, each
 fallback route (a refused fallback is left out of the chain), a route that
@@ -85,11 +114,14 @@ reference when profiles supply their own endpoint or credential.
 State: `managed_provider_read_scope` reads the managed file once when a request
 enters it and keeps that read, with the provider view and the credential ledger,
 in thread-local state (`_thread_ctx.managed_scope` and
-`_thread_ctx.provider_read_config`). The 401 self-heal and retry re-resolutions
-read through that view. The state exists only inside the scope, a nested scope
-for the same profile home reuses it, and the previous state is restored on exit,
-so nothing carries over to another request. A route judged outside any scope
-reads the managed file itself.
+`_thread_ctx.provider_read_config`). The view also records the managed-added
+provider identities and the identities whose route the profile already owns
+(`_thread_ctx.managed_added_provider_slugs` and
+`_thread_ctx.managed_profile_owned_provider_slugs`). The 401 self-heal and retry
+re-resolutions read through that view. The state exists only inside the scope,
+a nested scope for the same profile home reuses it, and the previous state is
+restored on exit, so nothing carries over to another request. A route judged
+outside any scope reads the managed file itself.
 
 A managed record that writes no endpoint at all counts as declaring the
 provider's official endpoint as the Agent knows it: the bundled provider

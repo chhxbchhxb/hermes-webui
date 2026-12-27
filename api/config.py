@@ -3412,28 +3412,26 @@ def _managed_provider_view(home, managed):
         load_profile_config,
         profile_env_binding,
     )
-    from hermes_cli.config import _deep_merge
 
-    path = isolated_profile_config_path(home)
+    # The raw source matches what the same profile reads outside any managed
+    # scope (M5): the ambient file when the profile is the active home, the
+    # profile's own config.yaml otherwise. A named profile under an external
+    # HERMES_CONFIG_PATH keeps reading that outer file here, exactly as the
+    # catalog does when no managed file is in play -- the managed overlay
+    # must never switch the read source behind the catalog's back.
+    source = _profile_home_config_source(home, isolate_config_override=False)
+    path = _get_config_path() if source is _AMBIENT_CONFIG else source
     env = profile_env_binding(home)
-    # Parse through the profile loader, pinned to the isolated config source, so
+    # Parse through the profile loader, pinned to the config source above, so
     # this reader goes through the helper like every other ${VAR}-bound reader:
     # the RAW document merges with the managed overlay first, and the single
     # expansion below (under the same binding) covers the merged view.
     raw = load_profile_config(home, env=env, raw=True, config_path=path) if path is not None else {}
-    # A managed record that names no endpoint adds to a record the profile has;
-    # on its own it is not a route, and the Agent resolves that provider itself.
-    own = raw.get("providers") if isinstance(raw, dict) else None
-    own = own if isinstance(own, dict) else {}
-    managed = {
-        name: record
-        for name, record in managed.items()
-        if name in own
-        or (isinstance(record, dict) and any(record.get(field) for field in _RAW_PROVIDER_URL_FIELDS))
-    }
     previous_env = getattr(_thread_ctx, "env", {})
     previous_block = getattr(_thread_ctx, "block_process_env_fallback", False)
     previous_view = getattr(_thread_ctx, "provider_read_config", None)
+    previous_added = getattr(_thread_ctx, "managed_added_provider_slugs", None)
+    previous_owned = getattr(_thread_ctx, "managed_profile_owned_provider_slugs", None)
     try:
         _set_thread_env(**env)
         _thread_ctx.block_process_env_fallback = True
@@ -3444,17 +3442,189 @@ def _managed_provider_view(home, managed):
         # unexpanded, exactly as the profile loader serves it.
         # The managed read can be shared with a nested scope, so the view
         # never holds its objects.
-        view = expand_profile_config(
-            home, _deep_merge(raw, {"providers": copy.deepcopy(managed)}), env=env
-        )
+        merged, added, owned = _managed_merge_profile_targets(raw, managed)
+        view = expand_profile_config(home, merged, env=env)
         assert isinstance(view, dict)  # a mapping merged and expanded as a mapping
         _apply_config_defaults(view)
         _thread_ctx.provider_read_config = view
+        _thread_ctx.managed_added_provider_slugs = tuple(added)
+        _thread_ctx.managed_profile_owned_provider_slugs = tuple(owned)
         yield
     finally:
         _thread_ctx.provider_read_config = previous_view
         _thread_ctx.env = previous_env
         _thread_ctx.block_process_env_fallback = previous_block
+        if previous_added is None:
+            _thread_ctx.__dict__.pop("managed_added_provider_slugs", None)
+        else:
+            _thread_ctx.managed_added_provider_slugs = previous_added
+        if previous_owned is None:
+            _thread_ctx.__dict__.pop("managed_profile_owned_provider_slugs", None)
+        else:
+            _thread_ctx.managed_profile_owned_provider_slugs = previous_owned
+
+
+def _provider_identity_forms(name: object) -> set[str]:
+    """All spellings one provider identity can be written as.
+
+    A provider name can appear as the raw config key (``Acme``), the canonical
+    slug (``acme``), a ``custom:<slug>`` id, or a vendor alias (``z-ai`` ->
+    ``zai``). A managed record and a profile record for the "same" provider
+    must match across every spelling, or a case/alias difference would mint a
+    duplicate identity and collide (M3). The returned set is used for
+    cross-spelling membership tests only.
+    """
+    lower = str(name or "").strip().lower()
+    forms: set[str] = {lower} if lower else set()
+    if lower:
+        canonical = _canonicalise_provider_id(lower)
+        if canonical:
+            forms.add(canonical)
+        slug = _custom_provider_slug_key(lower)
+        if slug:
+            forms.add(slug)
+            forms.add(f"custom:{slug}")
+        resolved = str(_resolve_provider_alias(lower) or "").strip().lower()
+        if resolved:
+            forms.add(resolved)
+    forms.discard("")
+    return forms
+
+
+def _provider_identity_matches(a: object, b: object) -> bool:
+    """True when ``a`` and ``b`` can name the same provider identity."""
+    return bool(_provider_identity_forms(a) & _provider_identity_forms(b))
+
+
+def _managed_record_has_own_endpoint(
+    record: dict, *, fields: "tuple[str, ...] | None" = None,
+) -> bool:
+    """Whether ``record`` declares a usable endpoint, expanded, unresolved-free.
+
+    Judged on the thread-local profile env (the scope sets it before the merge
+    runs), so a ``${VAR}`` the profile actually binds counts as its own
+    endpoint while an unbound reference is treated as absent. ``fields`` keeps
+    the model block's credential-shaped ``api`` key out of the endpoint set.
+    """
+    if not isinstance(record, dict):
+        return False
+    for field in fields or _RAW_PROVIDER_URL_FIELDS:
+        value = record.get(field)
+        if not isinstance(value, str) or not value.strip():
+            continue
+        expanded = _expand_env_vars(value)
+        if isinstance(expanded, str) and expanded.strip() and "${" not in expanded:
+            return True
+    return False
+
+
+def _managed_merge_profile_targets(raw: dict, managed: dict) -> tuple[dict, tuple, tuple]:
+    """Fold managed provider records into a profile read view (pure).
+
+    Returns ``(merged_raw, added_slugs, owned_slugs)``: a deep copy of the raw
+    profile document whose ``providers`` / ``custom_providers`` carry the managed
+    fields the profile does not own itself, the providers keys the merge ADDED
+    (identities the profile never named), and the managed identities whose route
+    the profile already owns. ``added_slugs`` lets
+    ``resolve_model_provider()`` keep those identities from winning bare
+    routing (E). ``owned_slugs`` lets credential-pool resolution use this same
+    view instead of letting the Agent's managed-wins overlay reseed a managed
+    key beside the profile's own route.
+
+    Per managed record, in the maintenance-approved order:
+
+    * find the profile target by identity -- model.provider first (it is the
+      strongest claim: a provider the model block names is never an ADDED
+      identity), then providers key/name/provider_key, then custom_providers
+      name/provider_key;
+    * a target WITH its own endpoint wins: the whole managed record is
+      skipped, key included (the profile's own endpoint and credential stay);
+    * a target WITHOUT an endpoint is deep-merged in place -- never a second
+      record for the same identity (M3);
+    * no target + a managed endpoint -> the record joins ``providers`` under
+      its own key and that key is an ADDED identity;
+    * no target + no endpoint -> skipped (the P1 models-only picker allowlist
+      is kept separately by ``_managed_catalog_record``, never as a route).
+    """
+    from hermes_cli.config import _deep_merge
+
+    merged = copy.deepcopy(raw) if isinstance(raw, dict) else {}
+    own_providers = merged.get("providers")
+    if not isinstance(own_providers, dict):
+        own_providers = {}
+        merged["providers"] = own_providers
+    custom_list = merged.get("custom_providers")
+    if not isinstance(custom_list, list):
+        custom_list = []
+        merged["custom_providers"] = custom_list
+    model_block = merged.get("model")
+    added: list[str] = []
+    owned: list[str] = []
+    for key, record in managed.items():
+        if not isinstance(record, dict):
+            continue
+        model_claims = isinstance(model_block, dict) and _provider_identity_matches(
+            model_block.get("provider"), key
+        )
+        if model_claims and _managed_record_has_own_endpoint(
+            model_block, fields=("base_url",)
+        ):
+            # The active model block owns its route. A same-identity providers
+            # row without an endpoint must not become a back door for a managed
+            # URL to replace model.base_url.
+            owned.append(key)
+            continue
+        target = None  # ("providers", pkey, record) | ("custom", index, record)
+        for pkey, prec in own_providers.items():
+            if _provider_identity_matches(pkey, key) or (
+                isinstance(prec, dict)
+                and (
+                    _provider_identity_matches(prec.get("name"), key)
+                    or _provider_identity_matches(prec.get("provider_key"), key)
+                )
+            ):
+                target = ("providers", pkey, prec)
+                break
+        if target is None:
+            for idx, centry in enumerate(custom_list):
+                if isinstance(centry, dict) and (
+                    _provider_identity_matches(centry.get("name"), key)
+                    or _provider_identity_matches(centry.get("provider_key"), key)
+                ):
+                    target = ("custom", idx, centry)
+                    break
+        if target is not None:
+            _tkind, _tid, trec = target
+            if _managed_record_has_own_endpoint(trec):
+                # The profile's own record owns a route. The managed record is
+                # not merged at all -- not even when it names the same URL --
+                # so its credential can never replace the profile's own.
+                owned.append(key)
+                continue
+            if _tkind == "providers":
+                own_providers[_tid] = _deep_merge(trec, record)
+            else:  # custom_providers[] row -- the exact-row authority
+                custom_list[_tid] = _deep_merge(trec, record)
+        elif model_claims:
+            # The model block names this identity, so it is not an ADDED one.
+            # Its own model.base_url was handled above; here it has none.
+            if _managed_record_has_own_endpoint(record):
+                # A managed record WITH an endpoint is carried as the providers
+                # row the model routes through (the active managed-only case),
+                # reusing any existing same-key row.
+                own_providers[key] = _deep_merge(own_providers.get(key) or {}, record)
+            elif isinstance(model_block, dict):
+                # An endpoint-less managed record (models-only allowlist or a
+                # key-only row) merges onto the model block itself -- the
+                # profile target C names -- and never mints a providers row:
+                # a providers row for it would be read as a named-custom route
+                # and displace the builtin/model route (M1/M2, #9120 partial
+                # records).
+                merged["model"] = _deep_merge(model_block, record)
+        elif _managed_record_has_own_endpoint(record):
+            own_providers[key] = copy.deepcopy(record)
+            added.append(key)
+    return merged, tuple(added), tuple(owned)
 
 
 def _managed_catalog_record(provider_id: object) -> dict | None:
@@ -3743,6 +3913,42 @@ def resolve_model_provider(model_id: str, *, explicitly_picked: bool = False) ->
     model_id = (model_id or "").strip()
     if not model_id:
         return _finalize(model_id, config_provider, config_base_url)
+
+    # Managed-added providers (D) are routes ONLY when they are the ACTIVE
+    # provider or are explicitly @hinted (M1/M2): an added record's models
+    # list must never win a bare model that belongs to the profile's own
+    # provider. Block every added slug whose identity neither the configured
+    # provider nor an explicit @provider:model hint names, then scan the
+    # filtered copy so bare routing never sees the added rows -- while an
+    # active managed-only provider and an explicit @managed-only hint keep
+    # working.
+    _added_slugs = getattr(_thread_ctx, "managed_added_provider_slugs", None) or ()
+    if _added_slugs:
+        _active_forms = _provider_identity_forms(config_provider)
+        _explicit_forms: set[str] = set()
+        _parsed_hint = _parse_provider_qualified_model_id(model_id)
+        if _parsed_hint is not None:
+            _explicit_forms = _provider_identity_forms(_parsed_hint[1])
+        _allowed = _active_forms | _explicit_forms
+        _blocked = tuple(
+            slug
+            for slug in _added_slugs
+            if not (_provider_identity_forms(slug) & _allowed)
+        )
+        if _blocked:
+            cfg = copy.deepcopy(cfg)
+            _providers_cfg = cfg.get("providers")
+            if isinstance(_providers_cfg, dict):
+                _drop = [
+                    key
+                    for key in _providers_cfg
+                    if any(
+                        _provider_identity_forms(key) & _provider_identity_forms(slug)
+                        for slug in _blocked
+                    )
+                ]
+                for key in _drop:
+                    _providers_cfg.pop(key, None)
 
     # The Custom lane of the configured endpoint (#7955). It is bound to
     # ``model.base_url`` and answered before anything is looked up by name: a
@@ -6240,13 +6446,18 @@ def _custom_record_acp_transport(record: dict) -> dict:
     return owned
 
 
-def _custom_record_pool_runtime(base_url: str | None, record: dict) -> dict | None:
+def _custom_record_pool_runtime(
+    base_url: str | None, record: dict, *, config_view: dict | None = None,
+) -> dict | None:
     """Runtime dict from the credential pool that owns ``base_url``, else None.
 
     Delegates to the installed runtime's own pool lookup so pool ownership,
     ordering and the loopback placeholder behave exactly as they do for a CLI
-    send. Best-effort: builds that do not expose the helper (or a stubbed
-    runtime module) simply report no pool.
+    send. When the WebUI managed read view is available, freeze the Agent's
+    resolver to THAT view: otherwise the Agent re-applies its managed-wins
+    overlay while seeding the pool and can put a managed key back beside a
+    profile-owned route the view deliberately kept. Best-effort: builds that do
+    not expose the helper or the frozen-config seam keep the legacy lookup.
     """
     if not base_url:
         return None
@@ -6256,12 +6467,19 @@ def _custom_record_pool_runtime(base_url: str | None, record: dict) -> dict | No
         resolve_pool = getattr(_runtime_provider, "_try_resolve_from_custom_pool", None)
         if resolve_pool is None:
             return None
-        return resolve_pool(
+        args = (
             base_url,
             "custom",
             _custom_record_api_mode(record),
-            provider_name=str(record.get("provider_key") or record.get("name") or "") or None,
         )
+        kwargs = {
+            "provider_name": str(record.get("provider_key") or record.get("name") or "") or None,
+        }
+        freeze = getattr(_runtime_provider, "frozen_runtime_config", None)
+        if config_view is not None and freeze is not None:
+            with freeze(config_view):
+                return resolve_pool(*args, **kwargs)
+        return resolve_pool(*args, **kwargs)
     except Exception:
         return None
 
@@ -6403,8 +6621,10 @@ def resolve_custom_provider_bundle(
         the record's own credential, resolved through the SAME ladder the
         runtime uses for a named custom provider: pool credential, then literal
         / ``${ENV}`` / ``key_env`` / ``CUSTOM_<SLUG>_API_KEY``, then a host-gated
-        env key — with ``key_cmd`` overriding the static forms because it mints a
-        fresh bearer per request. May be a callable (``key_cmd`` token provider).
+        env key. A ``key_cmd`` token provider is built ONLY when none of the
+        static forms resolved (a profile literal api_key merged onto the same
+        record must survive a managed key_cmd), and it never displaces a pooled
+        credential. May be a callable (``key_cmd`` token provider).
     ``keyless``
         True only when the record DECLARES no credential source at all, i.e. the
         endpoint is genuinely unauthenticated. A declared-but-unresolved
@@ -6487,7 +6707,8 @@ def resolve_custom_provider_bundle(
             "owned": {},
         }
 
-    record, source, is_exact, status = _select_custom_provider_record(pid, slug, _provider_read_config(refresh=True))
+    config_view = _provider_read_config(refresh=True)
+    record, source, is_exact, status = _select_custom_provider_record(pid, slug, config_view)
     if record is None:
         return _unowned_custom_provider_bundle(pid, slug, status)
 
@@ -6501,8 +6722,18 @@ def resolve_custom_provider_bundle(
 
     # Pool first, exactly like the runtime's named-custom path: a pooled
     # endpoint's credential AND its pool object come from the same lookup.
+    # Only a profile-owned route freezes that lookup to this view. Managed-only
+    # and managed-filled routes keep the Agent's legacy pool behavior; without a
+    # managed override there is nothing to diverge from.
     api_key = None
-    pool_runtime = None if lookup_only else _custom_record_pool_runtime(base_url, record)
+    _owned_slugs = getattr(_thread_ctx, "managed_profile_owned_provider_slugs", None) or ()
+    _profile_owned = any(
+        _provider_identity_forms(pid) & _provider_identity_forms(slug)
+        for slug in _owned_slugs
+    )
+    pool_runtime = None if lookup_only else _custom_record_pool_runtime(
+        base_url, record, config_view=config_view if _profile_owned else None
+    )
     if pool_runtime:
         api_key = pool_runtime.get("api_key") or None
         if pool_runtime.get("credential_pool") is not None:
@@ -6513,10 +6744,11 @@ def resolve_custom_provider_bundle(
     if not api_key and not lookup_only:
         api_key = _host_gated_env_key(base_url)
 
-    # ``key_cmd`` beats a static api_key / key_env (short-lived bearers go stale
-    # mid-session), but never displaces a pooled credential, which the pool
-    # itself already rotates.
-    if not pool_runtime and not lookup_only:
+    # ``key_cmd`` mints a fresh bearer per request, but only when the record
+    # resolved NO static key: a profile literal api_key / ${ENV} / key_env
+    # merged onto the same record must survive a managed key_cmd (M4), and a
+    # pooled credential is never displaced either -- the pool rotates itself.
+    if not api_key and not pool_runtime and not lookup_only:
         token_provider = _custom_record_key_cmd_provider(base_url, record, pid)
         if token_provider is not None:
             api_key = token_provider
@@ -10885,7 +11117,13 @@ def _models_cache_source_fingerprint() -> dict:
             # catalog actually read would leave `/api/models` serving stale data.
             managed_providers = _managed_scope_mapping().get("providers")
             if isinstance(managed_providers, dict) and managed_providers:
-                profile_path = isolated_profile_config_path(home) or home / "config.yaml"
+                # The cache identity must follow the file the catalog ACTUALLY
+                # reads: the same source _managed_provider_view now uses (M5),
+                # so a named profile under an external HERMES_CONFIG_PATH keeps
+                # tracking that outer file, never the profile's own config.yaml.
+                _src = _profile_home_config_source(home, isolate_config_override=False)
+                profile_path = _get_config_path() if _src is _AMBIENT_CONFIG else _src
+                profile_path = profile_path or home / "config.yaml"
                 sources["config_yaml"] = _models_cache_file_fingerprint(profile_path)
             # No values: catches in-place edits, chmod and atomic replacement.
             sources["managed_config"] = [

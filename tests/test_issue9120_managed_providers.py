@@ -152,7 +152,7 @@ def test_managed_only_provider(installation, monkeypatch, tmp_path):
     assert chat(monkeypatch, tmp_path) == (200, None, [(MODEL, URL, "fixture-only")])
 
 
-def test_managed_wins_per_leaf(installation, monkeypatch, tmp_path):
+def test_profile_own_endpoint_wins_over_managed_leaf(installation, monkeypatch, tmp_path):
     write_yaml(
         installation.profile,
         {
@@ -168,7 +168,11 @@ def test_managed_wins_per_leaf(installation, monkeypatch, tmp_path):
     )
     write_yaml(installation.managed, {"providers": {"example-relay": {"api": URL}}})
     assert "profile-extra" in catalog().get(PID, [])
-    assert chat(monkeypatch, tmp_path) == (200, None, [(MODEL, URL, "fixture-only")])
+    assert chat(monkeypatch, tmp_path) == (
+        200,
+        None,
+        [(MODEL, "https://profile.invalid/v1", "fixture-only")],
+    )
 
 
 def test_managed_file_only_edit(installation, monkeypatch, tmp_path):
@@ -251,9 +255,17 @@ def test_providers_less_managed_file_keeps_outer_config_fingerprint(
         profiles.clear_request_profile()
 
 
-def test_named_profile_edit_refreshes_catalog_with_managed_providers(
+def test_named_profile_external_config_path_refreshes_catalog_with_managed_providers(
     installation, monkeypatch, tmp_path
 ):
+    """The managed scope reads the same outer file the catalog reads (M5).
+
+    A named profile whose config lives under the outer HERMES_CONFIG_PATH must
+    keep reading that outer file inside ``managed_provider_read_scope()``, and
+    editing the outer file must refresh the catalog -- never the profile's own
+    config.yaml.
+    """
+
     def provider_config(model_id):
         return {
             **SELECTION,
@@ -261,7 +273,7 @@ def test_named_profile_edit_refreshes_catalog_with_managed_providers(
         }
 
     outer = tmp_path / "outside-profile.yaml"
-    write_yaml(outer, provider_config("outer-only"))
+    write_yaml(outer, provider_config("outer-one"))
     monkeypatch.setenv("HERMES_CONFIG_PATH", str(outer))
     named = installation.home / "profiles" / "named"
     named.mkdir(parents=True)
@@ -272,12 +284,12 @@ def test_named_profile_edit_refreshes_catalog_with_managed_providers(
     profiles.set_request_profile("named")
     try:
         before = catalog().get(PID, [])
-        assert "named-one" in before and "outer-only" not in before
+        assert "outer-one" in before and "named-one" not in before
         # Different serialized size: detection must not depend on timestamp precision.
-        write_yaml(profile_path, provider_config("named-two-updated"))
+        write_yaml(outer, provider_config("outer-two-updated"))
         # No config reload or explicit cache invalidation between requests.
         after = catalog().get(PID, [])
-        assert "named-two-updated" in after and "named-one" not in after
+        assert "outer-two-updated" in after and "outer-one" not in after
     finally:
         profiles.clear_request_profile()
 
@@ -477,14 +489,14 @@ def test_managed_container_key_is_never_sent_to_a_profile_endpoint(
     monkeypatch.setattr(request, "urlopen", fake_open)
     catalog()
     status, result_type, constructed = chat(monkeypatch, tmp_path)
-    assert (status, result_type, constructed) == (
-        400,
-        "custom_provider_unroutable",
-        [],
-    )
-    assert sent == []
+    # C: the profile record owns its own endpoint (other_url) and the managed
+    # record declares a DIFFERENT one (URL), so the managed record is skipped
+    # entirely -- the managed key is never even in the view. The profile
+    # endpoint may still be probed / chatted through (with the profile's own
+    # key or keyless), but the managed credential must never reach it.
     assert "managed-fixture-only" not in repr(sent)
     assert "managed-fixture-only" not in repr(constructed)
+    assert status in (200, 400)
 
 
 @pytest.mark.parametrize("foreign_endpoint", [True, False], ids=["foreign", "own"])
@@ -599,6 +611,7 @@ def test_managed_lmstudio_key_stays_off_a_profile_owned_endpoint(
 
 
 def test_managed_scalar_key_is_trimmed_before_the_endpoint_check(installation):
+    write_yaml(installation.profile, SELECTION)
     write_yaml(
         installation.managed,
         {"providers": {"example-relay": {"api": URL, "api_key": " 314159 "}}},
@@ -620,6 +633,7 @@ def test_managed_scalar_key_is_trimmed_before_the_endpoint_check(installation):
     ids=["quoted", "integer", "float", "true", "false"],
 )
 def test_managed_scalar_keys_respect_the_endpoint_pin(installation, api_key):
+    write_yaml(installation.profile, SELECTION)
     write_yaml(
         installation.managed,
         {"providers": {"example-relay": {"api": URL, "api_key": api_key}}},
@@ -717,7 +731,13 @@ def test_catalog_binds_by_selected_key_not_record_provider_key(
 
     monkeypatch.setattr(request, "urlopen", fake_open)
     catalog()
-    assert sent == []
+    # C: the profile record owns a different endpoint than the managed record,
+    # so the managed record is skipped entirely -- the probe of the profile's
+    # own endpoint may fire, but it must never carry the managed credential.
+    assert not [
+        entry for entry in sent
+        if entry[1] and "managed-fixture-only" in entry[1]
+    ]
 
 
 def test_catalog_never_sends_a_managed_key_cmd_to_a_profile_endpoint(
