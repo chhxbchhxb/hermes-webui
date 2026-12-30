@@ -1,0 +1,356 @@
+{
+  "base_sha": "6880224764e3770ae10b599808fe4bc0263500f4",
+  "head_sha": "7e3d81293d53f66a9648850f9cd767015b70a971",
+  "merge_base": "6880224764e3770ae10b599808fe4bc0263500f4",
+  "diff": {
+    "files": 20,
+    "additions": 3102,
+    "deletions": 4,
+    "paths": [
+      {
+        "path": "static/i18n.js",
+        "additions": 30,
+        "deletions": 0
+      },
+      {
+        "path": "static/style.css",
+        "additions": 58,
+        "deletions": 1
+      },
+      {
+        "path": "static/ui.js",
+        "additions": 142,
+        "deletions": 2
+      },
+      {
+        "path": "tests/test_7686_round11_findings.py",
+        "additions": 116,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_chinese_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_composer_footer_fit_freeze.py",
+        "additions": 302,
+        "deletions": 1
+      },
+      {
+        "path": "tests/test_czech_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_issue1804_footer_fit_dom.py",
+        "additions": 745,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_issue1804_send_button_label.py",
+        "additions": 557,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_issue1804_send_button_label_dom.py",
+        "additions": 499,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_issue1804_send_button_label_locale_restamp.py",
+        "additions": 306,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_issue7686_composer_review_round3.py",
+        "additions": 307,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_japanese_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_korean_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_polish_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_russian_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_spanish_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_turkish_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_vietnamese_locale.py",
+        "additions": 4,
+        "deletions": 0
+      },
+      {
+        "path": "tests/test_zh_hant_locale.py",
+        "additions": 4,
+        "deletions": 0
+      }
+    ]
+  },
+  "locales_total": 15,
+  "locale_order": [
+    "en",
+    "it",
+    "ja",
+    "ru",
+    "es",
+    "de",
+    "zh",
+    "zh-Hant",
+    "pt",
+    "ko",
+    "fr",
+    "cs",
+    "tr",
+    "pl",
+    "vi"
+  ],
+  "locales_with_any_real_translation": [
+    "en"
+  ],
+  "locales_english_fallback": [
+    "it",
+    "ja",
+    "ru",
+    "es",
+    "de",
+    "zh",
+    "zh-Hant",
+    "pt",
+    "ko",
+    "fr",
+    "cs",
+    "tr",
+    "pl",
+    "vi"
+  ],
+  "key_coverage": {
+    "composer_action_stop": {
+      "en": "Stop",
+      "it": null,
+      "ja": null,
+      "ru": null,
+      "es": null,
+      "de": null,
+      "zh": null,
+      "zh-Hant": null,
+      "pt": null,
+      "ko": null,
+      "fr": null,
+      "cs": null,
+      "tr": null,
+      "pl": null,
+      "vi": null
+    },
+    "composer_action_queue": {
+      "en": "Queue",
+      "it": null,
+      "ja": null,
+      "ru": null,
+      "es": null,
+      "de": null,
+      "zh": null,
+      "zh-Hant": null,
+      "pt": null,
+      "ko": null,
+      "fr": null,
+      "cs": null,
+      "tr": null,
+      "pl": null,
+      "vi": null
+    },
+    "composer_action_interrupt": {
+      "en": "Interrupt",
+      "it": null,
+      "ja": null,
+      "ru": null,
+      "es": null,
+      "de": null,
+      "zh": null,
+      "zh-Hant": null,
+      "pt": null,
+      "ko": null,
+      "fr": null,
+      "cs": null,
+      "tr": null,
+      "pl": null,
+      "vi": null
+    },
+    "composer_action_steer": {
+      "en": "Steer",
+      "it": null,
+      "ja": null,
+      "ru": null,
+      "es": null,
+      "de": null,
+      "zh": null,
+      "zh-Hant": null,
+      "pt": null,
+      "ko": null,
+      "fr": null,
+      "cs": null,
+      "tr": null,
+      "pl": null,
+      "vi": null
+    }
+  },
+  "per_locale": {
+    "en": {
+      "keys_present": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ],
+      "english_fallback_keys": []
+    },
+    "it": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "ja": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "ru": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "es": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "de": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "zh": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "zh-Hant": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "pt": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "ko": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "fr": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "cs": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "tr": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "pl": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    },
+    "vi": {
+      "keys_present": [],
+      "english_fallback_keys": [
+        "composer_action_stop",
+        "composer_action_queue",
+        "composer_action_interrupt",
+        "composer_action_steer"
+      ]
+    }
+  }
+}
