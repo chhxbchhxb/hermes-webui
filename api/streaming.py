@@ -38,6 +38,7 @@ from api.config import (
     release_stream_owned_registries,
     LOCK, SESSIONS, SESSIONS_MAX, SESSION_DIR,
     _get_session_agent_lock, _alias_session_agent_lock,
+    _cancel_agent_prompt_cache_warming,
     _set_thread_env, _clear_thread_env,
     register_active_run, update_active_run, unregister_active_run,
     unregister_stream_owner,
@@ -4155,7 +4156,7 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
     """Bind THIS turn's session identity to the current (task/thread-local)
     context and return an opaque token for _reset_turn_session_identity.
 
-    Binds four context-locals so every session-key / UI-owner consumer is
+    Binds five context-locals so every session-key / UI-owner consumer is
     covered without a race:
       * ``tools.approval._approval_session_key`` — checked FIRST by
         ``get_current_session_key`` (the exact call terminal_tool.py makes for
@@ -4178,12 +4179,20 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         already set per turn for the same purpose but is a process-global that
         concurrent turns overwrite; this contextvar is task-local, so it is
         race-immune for exactly the reason the three bindings above are.
+      * ``gateway.session_context._SESSION_PLATFORM`` — the session platform
+        marker, bound to ``'webui'``. Turn-start still writes the same value
+        to ``os.environ``, but that copy is shared: each turn puts back the
+        value it saw at its own start, so when two chats overlap the one that
+        ends first removes the marker while the other is still running. The
+        context-local keeps it for this turn alone, until this turn ends.
 
     It deliberately does NOT call ``gateway.session_context.set_session_vars``:
-    that blanket setter also zeroes the platform/chat_id/user contextvars,
-    flipping ``HERMES_SESSION_PLATFORM`` from its env fallback (``'webui'``,
-    still written to os.environ at turn-start) to an explicit ``""`` — which
-    would break the ``notify_on_complete`` watcher registration gate.
+    that blanket setter also zeroes the chat_id/user contextvars (and the
+    platform, which is bound to ``'webui'`` here instead) to an explicit
+    ``""``, masking their env fallback. The ``notify_on_complete`` watcher
+    registration gate reads ``HERMES_SESSION_PLATFORM`` and the chat id
+    through that fallback-aware reader, so it sees ``'webui'`` from the
+    context-local and the chat id from the environment.
     """
     sid = str(session_id or "")
     tokens: dict = {}
@@ -4205,6 +4214,11 @@ def _set_turn_session_identity(session_id: str, workspace: str = ""):
         tokens["ui_session_id"] = _UI_SID.set(sid)
     except Exception:
         logger.debug("per-turn _SESSION_UI_SESSION_ID bind failed", exc_info=True)
+    try:
+        from gateway.session_context import _SESSION_PLATFORM as _SP
+        tokens["platform"] = _SP.set("webui")
+    except Exception:
+        logger.debug("per-turn _SESSION_PLATFORM bind failed", exc_info=True)
     if workspace:
         # Bound via the ContextVar directly, not ``set_session_cwd``, so the
         # reset below can use reset-token semantics like every sibling above.
@@ -4236,6 +4250,13 @@ def _reset_turn_session_identity(tokens) -> None:
             _SCWD.reset(tok)
         except Exception:
             logger.debug("per-turn _SESSION_CWD reset failed", exc_info=True)
+    tok = tokens.get("platform")
+    if tok is not None:
+        try:
+            from gateway.session_context import _SESSION_PLATFORM as _SP
+            _SP.reset(tok)
+        except Exception:
+            logger.debug("per-turn _SESSION_PLATFORM reset failed", exc_info=True)
     tok = tokens.get("ui_session_id")
     if tok is not None:
         try:
@@ -14267,6 +14288,38 @@ def _agent_cache_api_key_sig(resolved_api_key, credential_pool) -> str:
     return _hashlib.sha256((resolved_api_key or '').encode()).hexdigest()[:16]
 
 
+# Terminal backend identity for the agent cache signature (#6175, PR #6321).
+# One canonical fingerprint of the terminal backend fields lets a backend switch
+# (e.g. SSH endpoint or container image) mint a new agent instead of reusing an
+# agent built on the stale backend.
+_TERMINAL_BACKEND_IDENTITY_FIELDS: tuple[str, ...] = (
+    'TERMINAL_ENV',
+    'TERMINAL_SSH_HOST',
+    'TERMINAL_SSH_USER',
+    'TERMINAL_SSH_PORT',
+    'TERMINAL_SSH_KEY',
+    'TERMINAL_DOCKER_IMAGE',
+    'TERMINAL_SINGULARITY_IMAGE',
+    'TERMINAL_MODAL_IMAGE',
+    'TERMINAL_DAYTONA_IMAGE',
+)
+
+
+def _terminal_backend_identity(runtime_env: dict | None = None) -> tuple[str, ...]:
+    """Return a canonical hashable tuple of terminal backend identity fields."""
+    _env = runtime_env if isinstance(runtime_env, dict) else {}
+    identity: list[str] = []
+    for field in _TERMINAL_BACKEND_IDENTITY_FIELDS:
+        val = _env.get(field)
+        if val is None or val == '':
+            identity.append('')
+        elif isinstance(val, str):
+            identity.append(val)
+        else:
+            identity.append(str(val))
+    return tuple(identity)
+
+
 def _compute_agent_cache_signature(
     resolved_model: str | None,
     resolved_api_key: str | None,
@@ -14310,9 +14363,7 @@ def _compute_agent_cache_signature(
         provider_routing_kwargs or {},
         _public_prefill_context_status(prefill_context),
         profile_home or '',
-        _env.get('TERMINAL_ENV', '') or '',
-        _env.get('TERMINAL_SSH_HOST', '') or '',
-        _env.get('TERMINAL_SSH_USER', '') or '',
+        _terminal_backend_identity(_env),
     ], sort_keys=True)
     return _hashlib.sha256(_sig_blob.encode()).hexdigest()[:16]
 
@@ -14425,6 +14476,8 @@ def _close_evicted_agent_at_session_boundary(session_id: str, agent) -> bool:
     try:
         session_db = getattr(agent, '_session_db', None)
         if session_db is not None:
+            # #9706: stop the warmer's timer before its next tick reads a closed handle.
+            _cancel_agent_prompt_cache_warming(agent, "webui_eviction")
             session_db.close()
     except Exception:
         logger.debug("Failed to close evicted agent session DB for session %s", session_id, exc_info=True)
@@ -15492,7 +15545,8 @@ def _run_agent_streaming(
         # honours the pin from `api.profiles._pin_process_profile_home()`.
         try:
             from api.agent_compat import agent_attr
-            discover_mcp_tools = agent_attr("tools.mcp_tool", "discover_mcp_tools", "tools.mcp_tool_discovery")
+            from api.mcp_runtime import MCP_FUNCTION_HOMES
+            discover_mcp_tools = agent_attr("tools.mcp_tool", "discover_mcp_tools", MCP_FUNCTION_HOMES)
             discover_mcp_tools()
         except Exception:
             pass  # MCP not available or not configured — non-fatal

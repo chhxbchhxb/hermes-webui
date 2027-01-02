@@ -124,6 +124,13 @@ def _memory_manager_twin(**seam) -> types.ModuleType:
         twin.__dict__.update(
             {k: v for k, v in vars(real_mm).items() if not k.startswith("__") and k != "claim_instance"}
         )
+        manager_cls = twin.__dict__.get("MemoryManager")
+        if isinstance(manager_cls, type) and manager_cls.__module__ != twin.__name__:
+            # #9778: where ``agent.memory_manager`` is a package, ``MemoryManager`` and the
+            # ``claim_instance`` it calls live in a submodule, and WebUI looks the seam up
+            # where ``MemoryManager`` is defined. A subclass defined here keeps the twin the
+            # call site, so ``seam`` alone decides whether the stand-in has the seam.
+            twin.MemoryManager = type("MemoryManager", (manager_cls,), {"__module__": twin.__name__})
     twin.__dict__.update(seam)
     return twin
 
@@ -138,8 +145,12 @@ def _ensure_claim_seam(monkeypatch) -> None:
         import agent.memory_manager as real_mm  # noqa: PLC0415
     except Exception:
         real_mm = None
-    if real_mm is not None and callable(getattr(real_mm, "claim_instance", None)):
-        return
+    if real_mm is not None:
+        import api.memory_profile_scope as scope  # noqa: PLC0415
+
+        # #9778: in the package layout the seam is in the submodule that defines MemoryManager.
+        if callable(getattr(scope._claim_call_site(real_mm), "claim_instance", None)):
+            return
 
     def claim_instance(provider, home):
         return True
